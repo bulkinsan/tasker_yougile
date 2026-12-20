@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import calendar
 import datetime as dt
 import os
 import queue
 import threading
 import tkinter as tk
+import traceback
+from collections.abc import Callable
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
@@ -14,6 +17,7 @@ from typing import Any
 from . import APP_NAME, APP_VERSION
 from .config import (
     CACHE_DB_PATH,
+    DATA_DIR,
     DEFAULT_BASE_URL,
     ENV_FILE,
     AppConfig,
@@ -28,6 +32,218 @@ from .models import ActivityEvent, Board, Project, SyncProgress, SyncResult
 from .reports import ReportFiles, build_user_totals, format_number, write_csv_reports
 from .storage import CacheStorage
 from .sync import sync_and_collect
+
+DATE_DISPLAY_FORMAT = "%d.%m.%Y"
+_DATE_INPUT_FORMATS = ("%d.%m.%Y", "%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y")
+MONTH_NAMES_RU = (
+    "Январь",
+    "Февраль",
+    "Март",
+    "Апрель",
+    "Май",
+    "Июнь",
+    "Июль",
+    "Август",
+    "Сентябрь",
+    "Октябрь",
+    "Ноябрь",
+    "Декабрь",
+)
+WEEKDAY_SHORT_RU = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
+
+
+def format_user_date(value: dt.date) -> str:
+    """Форматирует дату для отображения в интерфейсе (ДД.ММ.ГГГГ)."""
+    return value.strftime(DATE_DISPLAY_FORMAT)
+
+
+def parse_user_date(raw: str) -> dt.date:
+    """Разбирает дату из строки (ДД.ММ.ГГГГ, ГГГГ-ММ-ДД, ДД/ММ/ГГГГ, ДД-ММ-ГГГГ)."""
+    text = raw.strip()
+    for fmt in _DATE_INPUT_FORMATS:
+        try:
+            return dt.datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    raise ValueError("Укажите дату в формате ДД.ММ.ГГГГ или ГГГГ-ММ-ДД")
+
+
+def compute_period_preset(preset: str, today: dt.date | None = None) -> tuple[dt.date, dt.date]:
+    """Вычисляет пару дат (начало, конец) для быстрого выбора периода."""
+    current = today or dt.date.today()
+    if preset == "today":
+        return current, current
+    if preset == "yesterday":
+        y = current - dt.timedelta(days=1)
+        return y, y
+    if preset == "this_week":
+        monday = current - dt.timedelta(days=current.weekday())
+        return monday, current
+    if preset == "7d":
+        return current - dt.timedelta(days=6), current
+    if preset == "30d":
+        return current - dt.timedelta(days=29), current
+    if preset == "month":
+        return current.replace(day=1), current
+    if preset == "prev_month":
+        first_of_this_month = current.replace(day=1)
+        last_of_prev = first_of_this_month - dt.timedelta(days=1)
+        first_of_prev = last_of_prev.replace(day=1)
+        return first_of_prev, last_of_prev
+    raise ValueError(f"Неизвестный пресет периода: {preset}")
+
+
+class DatePickerDialog(tk.Toplevel):
+    """Всплывающий календарь для выбора даты (без внешних зависимостей)."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        initial_date: dt.date,
+        on_select: Callable[[dt.date], None],
+        anchor_widget: tk.Widget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.title("Выбор даты")
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+
+        self._on_select = on_select
+        self._selected = initial_date
+        self._year = initial_date.year
+        self._month = initial_date.month
+        self._today = dt.date.today()
+        self._cal = calendar.Calendar(firstweekday=0)
+
+        self.bind("<Escape>", lambda _e: self.destroy())
+
+        outer = ttk.Frame(self, padding=8)
+        outer.pack(fill="both", expand=True)
+
+        # Навигация по месяцам и годам
+        nav = ttk.Frame(outer)
+        nav.pack(fill="x", pady=(0, 6))
+        ttk.Button(nav, text="«", width=3, command=lambda: self._shift_year(-1)).pack(side="left")
+        ttk.Button(nav, text="‹", width=3, command=lambda: self._shift_month(-1)).pack(
+            side="left", padx=(2, 4)
+        )
+        self._month_label_var = tk.StringVar()
+        ttk.Label(
+            nav,
+            textvariable=self._month_label_var,
+            anchor="center",
+            font=("Segoe UI", 9, "bold"),
+            width=16,
+        ).pack(side="left", fill="x", expand=True)
+        ttk.Button(nav, text="›", width=3, command=lambda: self._shift_month(1)).pack(
+            side="left", padx=(4, 2)
+        )
+        ttk.Button(nav, text="»", width=3, command=lambda: self._shift_year(1)).pack(side="left")
+
+        # Сетка дней
+        self._grid_frame = ttk.Frame(outer)
+        self._grid_frame.pack(fill="both", expand=True)
+
+        # Нижняя панель
+        footer = ttk.Frame(outer)
+        footer.pack(fill="x", pady=(6, 0))
+        ttk.Button(footer, text="Сегодня", command=self._pick_today).pack(side="left")
+        ttk.Button(footer, text="Закрыть", command=self.destroy).pack(side="right")
+
+        self._render_month()
+        self._position_near(anchor_widget)
+
+    def _position_near(self, anchor_widget: tk.Widget | None) -> None:
+        self.update_idletasks()
+        w = self.winfo_reqwidth()
+        h = self.winfo_reqheight()
+        screen_w = self.winfo_screenwidth()
+        screen_h = self.winfo_screenheight()
+
+        if anchor_widget is not None:
+            x = anchor_widget.winfo_rootx()
+            y = anchor_widget.winfo_rooty() + anchor_widget.winfo_height() + 2
+        else:
+            x = (screen_w - w) // 2
+            y = (screen_h - h) // 2
+
+        x = max(0, min(x, screen_w - w - 8))
+        y = max(0, min(y, screen_h - h - 40))
+        self.geometry(f"+{x}+{y}")
+
+    def _shift_year(self, delta: int) -> None:
+        new_year = self._year + delta
+        if 1970 <= new_year <= 2100:
+            self._year = new_year
+            self._render_month()
+
+    def _shift_month(self, delta: int) -> None:
+        month = self._month + delta
+        year = self._year
+        if month < 1:
+            month = 12
+            year -= 1
+        elif month > 12:
+            month = 1
+            year += 1
+        if 1970 <= year <= 2100:
+            self._year = year
+            self._month = month
+            self._render_month()
+
+    def _render_month(self) -> None:
+        for widget in self._grid_frame.winfo_children():
+            widget.destroy()
+
+        self._month_label_var.set(f"{MONTH_NAMES_RU[self._month - 1]} {self._year}")
+
+        for col, name in enumerate(WEEKDAY_SHORT_RU):
+            fg = "#b00020" if col >= 5 else "#333333"
+            tk.Label(
+                self._grid_frame,
+                text=name,
+                width=4,
+                font=("Segoe UI", 9, "bold"),
+                fg=fg,
+                pady=2,
+            ).grid(row=0, column=col)
+
+        for row_idx, week in enumerate(self._cal.monthdayscalendar(self._year, self._month), start=1):
+            for col_idx, day in enumerate(week):
+                if day == 0:
+                    tk.Label(self._grid_frame, text="", width=4).grid(row=row_idx, column=col_idx)
+                    continue
+                current = dt.date(self._year, self._month, day)
+                is_selected = current == self._selected
+                is_today = current == self._today
+                is_weekend = col_idx >= 5
+
+                bg = "#0078d4" if is_selected else ("#e6f2ff" if is_today else "#f5f5f5")
+                fg = "#ffffff" if is_selected else ("#b00020" if is_weekend else "#111111")
+                relief = "solid" if is_today and not is_selected else "flat"
+
+                btn = tk.Button(
+                    self._grid_frame,
+                    text=str(day),
+                    width=4,
+                    bg=bg,
+                    fg=fg,
+                    activebackground="#cce4f7",
+                    relief=relief,
+                    borderwidth=1,
+                    cursor="hand2",
+                    font=("Segoe UI", 9, "bold" if (is_selected or is_today) else "normal"),
+                    command=lambda d=current: self._choose(d),
+                )
+                btn.grid(row=row_idx, column=col_idx, padx=1, pady=1)
+
+    def _choose(self, value: dt.date) -> None:
+        self._on_select(value)
+        self.destroy()
+
+    def _pick_today(self) -> None:
+        self._choose(dt.date.today())
 
 
 class ConnectionDialog(tk.Toplevel):
@@ -279,30 +495,73 @@ class TaskReporterApp:
         period_frame = ttk.LabelFrame(mid, text="Период отчёта", padding=8, style="Header.TLabelframe")
         period_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
 
-        presets = ttk.Frame(period_frame)
-        presets.pack(fill="x", pady=(0, 8))
-        ttk.Button(presets, text="Сегодня", width=9, command=lambda: self._apply_preset("today")).pack(
-            side="left", padx=(0, 4)
-        )
-        ttk.Button(presets, text="Вчера", width=9, command=lambda: self._apply_preset("yesterday")).pack(
-            side="left", padx=(0, 4)
-        )
-        ttk.Button(presets, text="7 дней", width=9, command=lambda: self._apply_preset("7d")).pack(
-            side="left", padx=(0, 4)
-        )
-        ttk.Button(presets, text="Этот месяц", width=11, command=lambda: self._apply_preset("month")).pack(
-            side="left"
-        )
+        presets_row1 = ttk.Frame(period_frame)
+        presets_row1.pack(fill="x", pady=(0, 4))
+        for text, preset in (
+            ("Сегодня", "today"),
+            ("Вчера", "yesterday"),
+            ("Эта неделя", "this_week"),
+            ("7 дней", "7d"),
+        ):
+            ttk.Button(
+                presets_row1,
+                text=text,
+                width=11 if preset == "this_week" else 9,
+                command=lambda p=preset: self._apply_preset(p),
+            ).pack(side="left", padx=(0, 4))
+
+        presets_row2 = ttk.Frame(period_frame)
+        presets_row2.pack(fill="x", pady=(0, 8))
+        for text, preset, width in (
+            ("Этот месяц", "month", 11),
+            ("Прошлый месяц", "prev_month", 15),
+            ("30 дней", "30d", 9),
+        ):
+            ttk.Button(
+                presets_row2,
+                text=text,
+                width=width,
+                command=lambda p=preset: self._apply_preset(p),
+            ).pack(side="left", padx=(0, 4))
 
         dates = ttk.Frame(period_frame)
         dates.pack(fill="x")
-        ttk.Label(dates, text="С (ГГГГ-ММ-ДД):").grid(row=0, column=0, sticky="w", padx=(0, 6), pady=2)
-        self.date_from_var = tk.StringVar()
-        ttk.Entry(dates, textvariable=self.date_from_var, width=14).grid(row=0, column=1, sticky="w", pady=2)
 
-        ttk.Label(dates, text="По (ГГГГ-ММ-ДД):").grid(row=1, column=0, sticky="w", padx=(0, 6), pady=2)
+        self.date_from_var = tk.StringVar()
         self.date_to_var = tk.StringVar()
-        ttk.Entry(dates, textvariable=self.date_to_var, width=14).grid(row=1, column=1, sticky="w", pady=2)
+
+        ttk.Label(dates, text="С:").grid(row=0, column=0, sticky="w", padx=(0, 6), pady=2)
+        ttk.Entry(dates, textvariable=self.date_from_var, width=13).grid(
+            row=0, column=1, sticky="w", pady=2
+        )
+        self.date_from_btn = ttk.Button(
+            dates,
+            text="Календарь",
+            width=11,
+            command=lambda: self._open_date_picker("from"),
+        )
+        self.date_from_btn.grid(row=0, column=2, sticky="w", padx=(6, 0), pady=2)
+
+        ttk.Label(dates, text="По:").grid(row=1, column=0, sticky="w", padx=(0, 6), pady=2)
+        ttk.Entry(dates, textvariable=self.date_to_var, width=13).grid(
+            row=1, column=1, sticky="w", pady=2
+        )
+        self.date_to_btn = ttk.Button(
+            dates,
+            text="Календарь",
+            width=11,
+            command=lambda: self._open_date_picker("to"),
+        )
+        self.date_to_btn.grid(row=1, column=2, sticky="w", padx=(6, 0), pady=2)
+
+        self.period_hint_var = tk.StringVar(value="")
+        self.period_hint_label = ttk.Label(
+            period_frame, textvariable=self.period_hint_var, foreground="#444444"
+        )
+        self.period_hint_label.pack(anchor="w", pady=(6, 0))
+
+        self.date_from_var.trace_add("write", lambda *_: self._update_period_hint())
+        self.date_to_var.trace_add("write", lambda *_: self._update_period_hint())
 
         # Доски проекта (прокручиваемый список чекбоксов)
         boards_frame = ttk.LabelFrame(mid, text="Доски проекта", padding=8, style="Header.TLabelframe")
@@ -532,18 +791,60 @@ class TaskReporterApp:
             var.set(value)
 
     def _apply_preset(self, preset: str) -> None:
-        today = dt.date.today()
-        if preset == "today":
-            d1, d2 = today, today
-        elif preset == "yesterday":
-            y = today - dt.timedelta(days=1)
-            d1, d2 = y, y
-        elif preset == "7d":
-            d1, d2 = today - dt.timedelta(days=6), today
+        d1, d2 = compute_period_preset(preset)
+        self.date_from_var.set(format_user_date(d1))
+        self.date_to_var.set(format_user_date(d2))
+
+    def _open_date_picker(self, which: str) -> None:
+        target_var = self.date_from_var if which == "from" else self.date_to_var
+        anchor = self.date_from_btn if which == "from" else self.date_to_btn
+        try:
+            initial = parse_user_date(target_var.get())
+        except ValueError:
+            initial = dt.date.today()
+
+        def on_select(chosen: dt.date) -> None:
+            if which == "from":
+                self.date_from_var.set(format_user_date(chosen))
+                try:
+                    current_to = parse_user_date(self.date_to_var.get())
+                except ValueError:
+                    current_to = None
+                if current_to is not None and chosen > current_to:
+                    self.date_to_var.set(format_user_date(chosen))
+            else:
+                self.date_to_var.set(format_user_date(chosen))
+                try:
+                    current_from = parse_user_date(self.date_from_var.get())
+                except ValueError:
+                    current_from = None
+                if current_from is not None and chosen < current_from:
+                    self.date_from_var.set(format_user_date(chosen))
+
+        DatePickerDialog(self.root, initial, on_select, anchor_widget=anchor)
+
+    def _update_period_hint(self) -> None:
+        try:
+            d1 = parse_user_date(self.date_from_var.get())
+            d2 = parse_user_date(self.date_to_var.get())
+        except ValueError:
+            self.period_hint_var.set("Формат дат: ДД.ММ.ГГГГ или ГГГГ-ММ-ДД")
+            self.period_hint_label.configure(foreground="#b00020")
+            return
+
+        if d1 > d2:
+            self.period_hint_var.set("Начальная дата позже конечной")
+            self.period_hint_label.configure(foreground="#b00020")
+            return
+
+        days = (d2 - d1).days + 1
+        if d1 == d2:
+            self.period_hint_var.set(f"Период: {format_user_date(d1)} (1 дн.)")
         else:
-            d1, d2 = today.replace(day=1), today
-        self.date_from_var.set(d1.isoformat())
-        self.date_to_var.set(d2.isoformat())
+            self.period_hint_var.set(
+                f"Период: {format_user_date(d1)} — {format_user_date(d2)} ({days} дн.)"
+            )
+        self.period_hint_label.configure(foreground="#444444")
 
     def _choose_reports_dir(self) -> None:
         chosen = filedialog.askdirectory(initialdir=self.reports_dir_var.get() or str(Path.cwd()))
@@ -620,10 +921,12 @@ class TaskReporterApp:
             return
 
         try:
-            date_from = dt.date.fromisoformat(self.date_from_var.get().strip())
-            date_to = dt.date.fromisoformat(self.date_to_var.get().strip())
+            date_from = parse_user_date(self.date_from_var.get())
+            date_to = parse_user_date(self.date_to_var.get())
         except ValueError:
-            messagebox.showwarning("Период", "Укажите корректные даты в формате ГГГГ-ММ-ДД.")
+            messagebox.showwarning(
+                "Период", "Укажите корректные даты в формате ДД.ММ.ГГГГ или ГГГГ-ММ-ДД."
+            )
             return
         if date_from > date_to:
             messagebox.showwarning("Период", "Начальная дата не может быть позже конечной.")
@@ -880,10 +1183,36 @@ class TaskReporterApp:
 
 
 def main() -> int:
-    root = tk.Tk()
-    TaskReporterApp(root)
-    root.mainloop()
-    return 0
+    root: tk.Tk | None = None
+    try:
+        root = tk.Tk()
+        TaskReporterApp(root)
+        root.mainloop()
+        return 0
+    except Exception:  # noqa: BLE001
+        tb = traceback.format_exc()
+        log_path = DATA_DIR / "gui_error.log"
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            stamp = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            with log_path.open("a", encoding="utf-8") as f:
+                f.write(f"=== {stamp} ===\n{tb}\n")
+        except OSError:
+            pass
+        try:
+            err_root = root if root is not None else tk.Tk()
+            if root is None:
+                err_root.withdraw()
+            messagebox.showerror(
+                f"{APP_NAME} — ошибка запуска",
+                f"Не удалось запустить интерфейс.\n\nПодробности записаны в:\n{log_path}",
+                parent=err_root,
+            )
+            if root is None:
+                err_root.destroy()
+        except Exception:  # noqa: BLE001
+            pass
+        return 1
 
 
 if __name__ == "__main__":

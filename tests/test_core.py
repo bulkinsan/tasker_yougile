@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from task_reporter.gui import compute_period_preset, format_user_date, parse_user_date
 from task_reporter.models import Board, Column, TaskSnapshot, User
 from task_reporter.reports import build_user_totals, write_csv_reports
 from task_reporter.storage import CacheStorage
@@ -263,6 +264,61 @@ class TaskReporterCoreTests(unittest.TestCase):
             self.assertEqual(sum_rows[1][5], "1,25")
             self.assertEqual(sum_rows[1][6], "1")
             self.assertEqual(sum_rows[1][7], "В работе → Выполнено")
+
+    def test_parse_user_date(self) -> None:
+        expected = dt.date(2026, 12, 18)
+        self.assertEqual(parse_user_date("18.12.2026"), expected)
+        self.assertEqual(parse_user_date("2026-12-18"), expected)
+        self.assertEqual(parse_user_date("18/12/2026"), expected)
+        self.assertEqual(parse_user_date("18-12-2026"), expected)
+        self.assertEqual(parse_user_date("  18.12.2026  "), expected)
+        self.assertEqual(format_user_date(expected), "18.12.2026")
+        with self.assertRaises(ValueError):
+            parse_user_date("32.13.2026")
+        with self.assertRaises(ValueError):
+            parse_user_date("не дата")
+
+    def test_compute_period_preset(self) -> None:
+        # 2026-12-20 — воскресенье (weekday() == 6)
+        today = dt.date(2026, 12, 20)
+        self.assertEqual(compute_period_preset("today", today), (today, today))
+        self.assertEqual(
+            compute_period_preset("yesterday", today),
+            (dt.date(2026, 12, 19), dt.date(2026, 12, 19)),
+        )
+        self.assertEqual(
+            compute_period_preset("this_week", today),
+            (dt.date(2026, 12, 14), today),
+        )
+        self.assertEqual(
+            compute_period_preset("7d", today),
+            (dt.date(2026, 12, 14), today),
+        )
+        self.assertEqual(
+            compute_period_preset("30d", today),
+            (dt.date(2026, 11, 21), today),
+        )
+        self.assertEqual(
+            compute_period_preset("month", today),
+            (dt.date(2026, 12, 1), today),
+        )
+        self.assertEqual(
+            compute_period_preset("prev_month", today),
+            (dt.date(2026, 11, 1), dt.date(2026, 11, 30)),
+        )
+        # Проверка перехода года (январь -> декабрь прошлого года)
+        jan_day = dt.date(2026, 1, 15)
+        self.assertEqual(
+            compute_period_preset("prev_month", jan_day),
+            (dt.date(2025, 12, 1), dt.date(2025, 12, 31)),
+        )
+
+    def test_launcher_bat_uses_crlf(self) -> None:
+        bat_path = ROOT / "Запустить TaskReporter.bat"
+        self.assertTrue(bat_path.is_file(), f"Не найден {bat_path}")
+        raw = bat_path.read_bytes()
+        self.assertIn(b"\r\n", raw)
+        self.assertNotIn(b"\n", raw.replace(b"\r\n", b""))
 
 
 if __name__ == "__main__":
