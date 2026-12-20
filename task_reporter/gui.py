@@ -1,0 +1,890 @@
+"""Десктопный интерфейс Windows (tkinter/ttk) для TaskReporter."""
+
+from __future__ import annotations
+
+import datetime as dt
+import os
+import queue
+import threading
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+from typing import Any
+
+from . import APP_NAME, APP_VERSION
+from .config import (
+    CACHE_DB_PATH,
+    DEFAULT_BASE_URL,
+    ENV_FILE,
+    AppConfig,
+    is_default_working_board,
+    load_api_credentials,
+    load_app_config,
+    save_api_credentials,
+    save_app_config,
+)
+from .connectors import ConnectorError, YouGileConnector
+from .models import ActivityEvent, Board, Project, SyncProgress, SyncResult
+from .reports import ReportFiles, build_user_totals, format_number, write_csv_reports
+from .storage import CacheStorage
+from .sync import sync_and_collect
+
+
+class ConnectionDialog(tk.Toplevel):
+    """Модальное окно настройки подключения к YouGile (готовый ключ или выпуск по логину/паролю)."""
+
+    def __init__(self, parent: tk.Misc, on_saved: Any) -> None:
+        super().__init__(parent)
+        self.title("Подключение к YouGile (API)")
+        self.geometry("540x360")
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+        self.on_saved = on_saved
+        self._companies: list[dict[str, Any]] = []
+
+        api_key, base_url, source = load_api_credentials()
+
+        container = ttk.Frame(self, padding=12)
+        container.pack(fill="both", expand=True)
+
+        info_text = f"Файл хранения: {ENV_FILE}"
+        if source:
+            info_text += f"\nТекущий ключ загружен из: {source}"
+        ttk.Label(container, text=info_text, foreground="#444444", wraplength=500).pack(
+            anchor="w", pady=(0, 8)
+        )
+
+        notebook = ttk.Notebook(container)
+        notebook.pack(fill="both", expand=True)
+
+        # Вкладка 1: Вставить готовый ключ
+        tab_key = ttk.Frame(notebook, padding=12)
+        notebook.add(tab_key, text="Вставить API-ключ")
+
+        ttk.Label(tab_key, text="URL YouGile API v2:").pack(anchor="w")
+        self.url_var = tk.StringVar(value=base_url or DEFAULT_BASE_URL)
+        ttk.Entry(tab_key, textvariable=self.url_var).pack(fill="x", pady=(2, 10))
+
+        ttk.Label(tab_key, text="YOUGILE_API_KEY (Bearer-токен):").pack(anchor="w")
+        self.key_var = tk.StringVar(value=api_key)
+        ttk.Entry(tab_key, textvariable=self.key_var, show="*").pack(fill="x", pady=(2, 6))
+
+        self.show_key_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            tab_key,
+            text="Показать ключ",
+            variable=self.show_key_var,
+            command=lambda: self._toggle_key(tab_key),
+        ).pack(anchor="w", pady=(0, 12))
+
+        self._key_entry = [w for w in tab_key.winfo_children() if isinstance(w, ttk.Entry)][1]
+        ttk.Button(tab_key, text="Проверить и сохранить", command=self._save_direct_key).pack(
+            anchor="e"
+        )
+
+        # Вкладка 2: Получить ключ по логину и паролю
+        tab_auth = ttk.Frame(notebook, padding=12)
+        notebook.add(tab_auth, text="Получить ключ по логину и паролю")
+
+        ttk.Label(tab_auth, text="URL YouGile API v2:").pack(anchor="w")
+        self.auth_url_var = tk.StringVar(value=base_url or DEFAULT_BASE_URL)
+        ttk.Entry(tab_auth, textvariable=self.auth_url_var).pack(fill="x", pady=(2, 6))
+
+        ttk.Label(tab_auth, text="Email от аккаунта YouGile:").pack(anchor="w")
+        self.login_var = tk.StringVar()
+        ttk.Entry(tab_auth, textvariable=self.login_var).pack(fill="x", pady=(2, 6))
+
+        ttk.Label(tab_auth, text="Пароль (не сохраняется на диске):").pack(anchor="w")
+        self.password_var = tk.StringVar()
+        ttk.Entry(tab_auth, textvariable=self.password_var, show="*").pack(fill="x", pady=(2, 8))
+
+        comp_row = ttk.Frame(tab_auth)
+        comp_row.pack(fill="x", pady=(0, 8))
+        ttk.Button(comp_row, text="Загрузить компании", command=self._load_companies).pack(side="left")
+        self.company_var = tk.StringVar()
+        self.company_combo = ttk.Combobox(comp_row, textvariable=self.company_var, state="readonly")
+        self.company_combo.pack(side="left", fill="x", expand=True, padx=(8, 0))
+
+        ttk.Button(
+            tab_auth,
+            text="Выпустить ключ и сохранить",
+            command=self._issue_key_by_password,
+        ).pack(anchor="e")
+
+        self.status_var = tk.StringVar(value="")
+        ttk.Label(container, textvariable=self.status_var, foreground="#0055aa", wraplength=500).pack(
+            anchor="w", pady=(8, 0)
+        )
+
+    def _toggle_key(self, _tab: ttk.Frame) -> None:
+        self._key_entry.configure(show="" if self.show_key_var.get() else "*")
+
+    def _save_direct_key(self) -> None:
+        api_key = self.key_var.get().strip()
+        base_url = self.url_var.get().strip() or DEFAULT_BASE_URL
+        if not api_key:
+            messagebox.showwarning("Проверка", "Введите API-ключ.", parent=self)
+            return
+        self.status_var.set("Проверяю ключ...")
+        self.update_idletasks()
+        try:
+            conn = YouGileConnector(api_key, base_url)
+            projects = conn.list_projects()
+        except ConnectorError as exc:
+            self.status_var.set("")
+            messagebox.showerror("Ошибка проверки", str(exc), parent=self)
+            return
+
+        save_api_credentials(api_key, base_url)
+        self.status_var.set(f"Ключ проверен и сохранён (проектов: {len(projects)}).")
+        messagebox.showinfo(
+            "Готово",
+            f"Подключение успешно!\nДоступно проектов: {len(projects)}.\nКлюч сохранён в {ENV_FILE}.",
+            parent=self,
+        )
+        self.on_saved()
+        self.destroy()
+
+    def _load_companies(self) -> None:
+        login = self.login_var.get().strip()
+        password = self.password_var.get()
+        base_url = self.auth_url_var.get().strip() or DEFAULT_BASE_URL
+        if not login or not password:
+            messagebox.showwarning("Ввод данных", "Введите email и пароль YouGile.", parent=self)
+            return
+        self.status_var.set("Запрашиваю список компаний...")
+        self.update_idletasks()
+        try:
+            self._companies = YouGileConnector.fetch_companies(login, password, base_url)
+        except ConnectorError as exc:
+            self.status_var.set("")
+            messagebox.showerror("Ошибка авторизации", str(exc), parent=self)
+            return
+
+        if not self._companies:
+            self.status_var.set("Список компаний пуст.")
+            messagebox.showwarning(
+                "Компании не найдены",
+                "Не удалось получить список компаний. Проверьте логин и пароль.",
+                parent=self,
+            )
+            return
+
+        labels = [f"{c.get('name', 'Без названия')} ({c.get('id', '')})" for c in self._companies]
+        self.company_combo.configure(values=labels)
+        self.company_combo.current(0)
+        self.status_var.set(f"Найдено компаний: {len(labels)}. Выберите нужную и нажмите «Выпустить ключ».")
+
+    def _issue_key_by_password(self) -> None:
+        login = self.login_var.get().strip()
+        password = self.password_var.get()
+        base_url = self.auth_url_var.get().strip() or DEFAULT_BASE_URL
+        idx = self.company_combo.current()
+        if idx < 0 or idx >= len(self._companies):
+            messagebox.showwarning("Выбор компании", "Сначала загрузите и выберите компанию.", parent=self)
+            return
+        company_id = str(self._companies[idx].get("id", "")).strip()
+        self.status_var.set("Выпускаю API-ключ...")
+        self.update_idletasks()
+        try:
+            key = YouGileConnector.create_api_key(login, password, company_id, base_url)
+            conn = YouGileConnector(key, base_url)
+            projects = conn.list_projects()
+        except ConnectorError as exc:
+            self.status_var.set("")
+            messagebox.showerror("Ошибка", str(exc), parent=self)
+            return
+
+        save_api_credentials(key, base_url)
+        messagebox.showinfo(
+            "Готово",
+            f"API-ключ выпущен и сохранён в {ENV_FILE}.\nДоступно проектов: {len(projects)}.",
+            parent=self,
+        )
+        self.on_saved()
+        self.destroy()
+
+
+class TaskReporterApp:
+    """Главное окно TaskReporter."""
+
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.root.title(f"{APP_NAME} {APP_VERSION} — Отчёт по часам и статусам YouGile")
+        self.root.geometry("1120x740")
+        self.root.minsize(920, 620)
+
+        self.cfg: AppConfig = load_app_config()
+        self.storage = CacheStorage(CACHE_DB_PATH)
+        self.msg_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
+        self.cancel_event = threading.Event()
+        self.worker_thread: threading.Thread | None = None
+
+        self.projects: list[Project] = []
+        self.boards: list[Board] = []
+        self.board_vars: dict[str, tk.BooleanVar] = {}
+        self.last_report_files: ReportFiles | None = None
+
+        self._configure_styles()
+        self._build_ui()
+        self._load_cached_meta()
+        self._apply_preset("today")
+        self._poll_queue()
+
+        # При наличии API-ключа мягко подгружаем актуальный список проектов и досок
+        api_key, _, _ = load_api_credentials()
+        if api_key:
+            self._append_log("API-ключ найден. Обновляю список проектов и досок...")
+            self.root.after(200, self._refresh_projects_async)
+        else:
+            self._append_log(
+                "API-ключ не найден. Нажмите «Подключение (API)» в верхней панели."
+            )
+
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _configure_styles(self) -> None:
+        style = ttk.Style()
+        if "vista" in style.theme_names():
+            style.theme_use("vista")
+        style.configure("Accent.TButton", font=("Segoe UI", 10, "bold"), padding=(12, 6))
+        style.configure("Header.TLabelframe.Label", font=("Segoe UI", 9, "bold"))
+
+    def _build_ui(self) -> None:
+        outer = ttk.Frame(self.root, padding=10)
+        outer.pack(fill="both", expand=True)
+
+        # 1. Верхняя панель: проект и подключение
+        top = ttk.LabelFrame(outer, text="Проект YouGile", padding=8, style="Header.TLabelframe")
+        top.pack(fill="x", pady=(0, 8))
+
+        ttk.Label(top, text="Проект:").pack(side="left")
+        self.project_var = tk.StringVar()
+        self.project_combo = ttk.Combobox(top, textvariable=self.project_var, state="readonly", width=42)
+        self.project_combo.pack(side="left", padx=(6, 8))
+        self.project_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_project_selected())
+
+        self.refresh_btn = ttk.Button(top, text="Обновить доски", command=self._refresh_projects_async)
+        self.refresh_btn.pack(side="left", padx=(0, 8))
+
+        ttk.Button(top, text="Подключение (API)", command=self._open_connection_dialog).pack(side="right")
+
+        # 2. Средний ряд: период слева + доски справа
+        mid = ttk.Frame(outer)
+        mid.pack(fill="x", pady=(0, 8))
+        mid.columnconfigure(1, weight=1)
+
+        # Период
+        period_frame = ttk.LabelFrame(mid, text="Период отчёта", padding=8, style="Header.TLabelframe")
+        period_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+
+        presets = ttk.Frame(period_frame)
+        presets.pack(fill="x", pady=(0, 8))
+        ttk.Button(presets, text="Сегодня", width=9, command=lambda: self._apply_preset("today")).pack(
+            side="left", padx=(0, 4)
+        )
+        ttk.Button(presets, text="Вчера", width=9, command=lambda: self._apply_preset("yesterday")).pack(
+            side="left", padx=(0, 4)
+        )
+        ttk.Button(presets, text="7 дней", width=9, command=lambda: self._apply_preset("7d")).pack(
+            side="left", padx=(0, 4)
+        )
+        ttk.Button(presets, text="Этот месяц", width=11, command=lambda: self._apply_preset("month")).pack(
+            side="left"
+        )
+
+        dates = ttk.Frame(period_frame)
+        dates.pack(fill="x")
+        ttk.Label(dates, text="С (ГГГГ-ММ-ДД):").grid(row=0, column=0, sticky="w", padx=(0, 6), pady=2)
+        self.date_from_var = tk.StringVar()
+        ttk.Entry(dates, textvariable=self.date_from_var, width=14).grid(row=0, column=1, sticky="w", pady=2)
+
+        ttk.Label(dates, text="По (ГГГГ-ММ-ДД):").grid(row=1, column=0, sticky="w", padx=(0, 6), pady=2)
+        self.date_to_var = tk.StringVar()
+        ttk.Entry(dates, textvariable=self.date_to_var, width=14).grid(row=1, column=1, sticky="w", pady=2)
+
+        # Доски проекта (прокручиваемый список чекбоксов)
+        boards_frame = ttk.LabelFrame(mid, text="Доски проекта", padding=8, style="Header.TLabelframe")
+        boards_frame.grid(row=0, column=1, sticky="nsew")
+
+        b_btns = ttk.Frame(boards_frame)
+        b_btns.pack(fill="x", pady=(0, 4))
+        ttk.Button(b_btns, text="Рабочие", width=10, command=self._select_working_boards).pack(
+            side="left", padx=(0, 4)
+        )
+        ttk.Button(b_btns, text="Все", width=7, command=lambda: self._set_all_boards(True)).pack(
+            side="left", padx=(0, 4)
+        )
+        ttk.Button(b_btns, text="Снять", width=8, command=lambda: self._set_all_boards(False)).pack(
+            side="left"
+        )
+
+        canvas_wrap = ttk.Frame(boards_frame)
+        canvas_wrap.pack(fill="both", expand=True)
+        self.boards_canvas = tk.Canvas(canvas_wrap, height=84, highlightthickness=0)
+        b_scroll = ttk.Scrollbar(canvas_wrap, orient="vertical", command=self.boards_canvas.yview)
+        self.boards_inner = ttk.Frame(self.boards_canvas)
+        self.boards_inner.bind(
+            "<Configure>",
+            lambda _e: self.boards_canvas.configure(scrollregion=self.boards_canvas.bbox("all")),
+        )
+        self.boards_canvas.create_window((0, 0), window=self.boards_inner, anchor="nw")
+        self.boards_canvas.configure(yscrollcommand=b_scroll.set)
+        self.boards_canvas.pack(side="left", fill="both", expand=True)
+        b_scroll.pack(side="right", fill="y")
+
+        # 3. Параметры и запуск отчёта
+        ctrl = ttk.LabelFrame(
+            outer, text="Выгрузка в CSV для Excel (UTF-8 BOM, разделитель ';')", padding=8, style="Header.TLabelframe"
+        )
+        ctrl.pack(fill="x", pady=(0, 8))
+
+        dir_row = ttk.Frame(ctrl)
+        dir_row.pack(fill="x", pady=(0, 6))
+        ttk.Label(dir_row, text="Папка отчётов:").pack(side="left")
+        self.reports_dir_var = tk.StringVar(value=self.cfg.reports_dir)
+        ttk.Entry(dir_row, textvariable=self.reports_dir_var).pack(
+            side="left", fill="x", expand=True, padx=(6, 6)
+        )
+        ttk.Button(dir_row, text="Обзор...", command=self._choose_reports_dir).pack(side="left")
+
+        opt_row = ttk.Frame(ctrl)
+        opt_row.pack(fill="x", pady=(0, 6))
+        self.mode_var = tk.StringVar(value="sync")
+        ttk.Radiobutton(
+            opt_row, text="Обновить с YouGile", value="sync", variable=self.mode_var
+        ).pack(side="left", padx=(0, 12))
+        ttk.Radiobutton(
+            opt_row, text="Только из кэша (мгновенно)", value="cache", variable=self.mode_var
+        ).pack(side="left", padx=(0, 16))
+
+        self.include_subtasks_var = tk.BooleanVar(value=self.cfg.include_subtasks)
+        ttk.Checkbutton(
+            opt_row, text="Подзадачи", variable=self.include_subtasks_var
+        ).pack(side="left", padx=(0, 12))
+
+        self.scan_active_var = tk.BooleanVar(value=self.cfg.scan_active_columns)
+        ttk.Checkbutton(
+            opt_row, text="Проверять активные колонки", variable=self.scan_active_var
+        ).pack(side="left")
+
+        self.cancel_btn = ttk.Button(
+            opt_row, text="Отменить", command=self._cancel_run, state="disabled"
+        )
+        self.cancel_btn.pack(side="right", padx=(6, 0))
+        self.run_btn = ttk.Button(
+            opt_row,
+            text="Сформировать отчёт (CSV)",
+            style="Accent.TButton",
+            command=self._start_report_async,
+        )
+        self.run_btn.pack(side="right")
+
+        prog_row = ttk.Frame(ctrl)
+        prog_row.pack(fill="x")
+        self.progress = ttk.Progressbar(prog_row, mode="determinate", maximum=100)
+        self.progress.pack(fill="x", pady=(0, 3))
+        self.status_var = tk.StringVar(value="Готов к работе.")
+        ttk.Label(prog_row, textvariable=self.status_var, foreground="#333333").pack(anchor="w")
+
+        # 4. Вкладки результатов
+        notebook = ttk.Notebook(outer)
+        notebook.pack(fill="both", expand=True, pady=(0, 8))
+
+        # Вкладка: Сводка по сотрудникам
+        tab_summary = ttk.Frame(notebook, padding=4)
+        notebook.add(tab_summary, text="Сводка по сотрудникам")
+        sum_cols = ("user", "hours", "tasks", "moves", "total")
+        self.summary_tree = ttk.Treeview(tab_summary, columns=sum_cols, show="headings")
+        sum_headers = {
+            "user": ("Сотрудник", 320, "w"),
+            "hours": ("Часов за период", 140, "e"),
+            "tasks": ("Задач с часами", 130, "center"),
+            "moves": ("Переводов статусов", 150, "center"),
+            "total": ("Всего событий", 130, "center"),
+        }
+        for col, (text, width, anchor) in sum_headers.items():
+            self.summary_tree.heading(
+                col, text=text, command=lambda c=col: self._sort_treeview(self.summary_tree, c, False)
+            )
+            self.summary_tree.column(col, width=width, anchor=anchor)
+        s_scroll = ttk.Scrollbar(tab_summary, orient="vertical", command=self.summary_tree.yview)
+        self.summary_tree.configure(yscrollcommand=s_scroll.set)
+        self.summary_tree.pack(side="left", fill="both", expand=True)
+        s_scroll.pack(side="right", fill="y")
+
+        # Вкладка: Журнал событий
+        tab_events = ttk.Frame(notebook, padding=4)
+        notebook.add(tab_events, text="Журнал событий")
+        ev_cols = ("dt", "user", "type", "board", "code", "title", "change", "hours")
+        self.events_tree = ttk.Treeview(tab_events, columns=ev_cols, show="headings")
+        ev_headers = {
+            "dt": ("Дата и время", 130, "center"),
+            "user": ("Сотрудник", 180, "w"),
+            "type": ("Тип", 115, "center"),
+            "board": ("Доска", 140, "w"),
+            "code": ("Код", 80, "center"),
+            "title": ("Задача", 250, "w"),
+            "change": ("Было → Стало", 180, "w"),
+            "hours": ("Часы", 65, "e"),
+        }
+        for col, (text, width, anchor) in ev_headers.items():
+            self.events_tree.heading(col, text=text)
+            self.events_tree.column(col, width=width, anchor=anchor)
+        e_scroll = ttk.Scrollbar(tab_events, orient="vertical", command=self.events_tree.yview)
+        self.events_tree.configure(yscrollcommand=e_scroll.set)
+        self.events_tree.pack(side="left", fill="both", expand=True)
+        e_scroll.pack(side="right", fill="y")
+
+        # Вкладка: Лог
+        tab_log = ttk.Frame(notebook, padding=4)
+        notebook.add(tab_log, text="Лог")
+        self.log_text = tk.Text(tab_log, state="disabled", wrap="word", font=("Consolas", 9))
+        l_scroll = ttk.Scrollbar(tab_log, orient="vertical", command=self.log_text.yview)
+        self.log_text.configure(yscrollcommand=l_scroll.set)
+        self.log_text.pack(side="left", fill="both", expand=True)
+        l_scroll.pack(side="right", fill="y")
+
+        # 5. Нижняя панель быстрого открытия файлов
+        bottom = ttk.Frame(outer)
+        bottom.pack(fill="x")
+        self.open_summary_btn = ttk.Button(
+            bottom, text="Открыть сводку (CSV)", command=self._open_summary_csv, state="disabled"
+        )
+        self.open_summary_btn.pack(side="left", padx=(0, 6))
+        self.open_events_btn = ttk.Button(
+            bottom, text="Открыть журнал (CSV)", command=self._open_events_csv, state="disabled"
+        )
+        self.open_events_btn.pack(side="left", padx=(0, 6))
+        ttk.Button(bottom, text="Открыть папку отчётов", command=self._open_reports_dir).pack(side="left")
+
+        self.totals_label_var = tk.StringVar(value="")
+        ttk.Label(bottom, textvariable=self.totals_label_var, font=("Segoe UI", 9, "bold")).pack(
+            side="right"
+        )
+
+    def _append_log(self, text: str) -> None:
+        ts = dt.datetime.now().strftime("%H:%M:%S")
+        self.log_text.configure(state="normal")
+        self.log_text.insert("end", f"[{ts}] {text}\n")
+        self.log_text.see("end")
+        self.log_text.configure(state="disabled")
+
+    def _load_cached_meta(self) -> None:
+        self.projects = self.storage.get_projects()
+        if not self.projects and self.cfg.project_id:
+            self.projects = [Project(id=self.cfg.project_id, title=self.cfg.project_title)]
+        self._render_projects()
+        self.boards = self.storage.get_boards(self._current_project_id())
+        self._render_boards()
+
+    def _render_projects(self) -> None:
+        titles = [f"{p.title}" for p in self.projects]
+        self.project_combo.configure(values=titles)
+        selected_idx = 0
+        for idx, p in enumerate(self.projects):
+            if p.id == self.cfg.project_id:
+                selected_idx = idx
+                break
+        if titles:
+            self.project_combo.current(selected_idx)
+
+    def _current_project_id(self) -> str:
+        idx = self.project_combo.current()
+        if 0 <= idx < len(self.projects):
+            return self.projects[idx].id
+        return self.cfg.project_id
+
+    def _current_project_title(self) -> str:
+        idx = self.project_combo.current()
+        if 0 <= idx < len(self.projects):
+            return self.projects[idx].title
+        return self.cfg.project_title
+
+    def _render_boards(self) -> None:
+        for widget in self.boards_inner.winfo_children():
+            widget.destroy()
+        self.board_vars.clear()
+
+        saved_ids = set(self.cfg.selected_board_ids)
+        use_saved = bool(saved_ids and any(b.id in saved_ids for b in self.boards))
+
+        for idx, board in enumerate(self.boards):
+            default_checked = (
+                (board.id in saved_ids) if use_saved else is_default_working_board(board.title)
+            )
+            var = tk.BooleanVar(value=default_checked)
+            self.board_vars[board.id] = var
+            row = idx // 2
+            col = idx % 2
+            ttk.Checkbutton(self.boards_inner, text=board.title, variable=var).grid(
+                row=row, column=col, sticky="w", padx=(2, 16), pady=1
+            )
+
+    def _select_working_boards(self) -> None:
+        for board in self.boards:
+            if board.id in self.board_vars:
+                self.board_vars[board.id].set(is_default_working_board(board.title))
+
+    def _set_all_boards(self, value: bool) -> None:
+        for var in self.board_vars.values():
+            var.set(value)
+
+    def _apply_preset(self, preset: str) -> None:
+        today = dt.date.today()
+        if preset == "today":
+            d1, d2 = today, today
+        elif preset == "yesterday":
+            y = today - dt.timedelta(days=1)
+            d1, d2 = y, y
+        elif preset == "7d":
+            d1, d2 = today - dt.timedelta(days=6), today
+        else:
+            d1, d2 = today.replace(day=1), today
+        self.date_from_var.set(d1.isoformat())
+        self.date_to_var.set(d2.isoformat())
+
+    def _choose_reports_dir(self) -> None:
+        chosen = filedialog.askdirectory(initialdir=self.reports_dir_var.get() or str(Path.cwd()))
+        if chosen:
+            self.reports_dir_var.set(chosen)
+
+    def _open_connection_dialog(self) -> None:
+        ConnectionDialog(self.root, on_saved=self._refresh_projects_async)
+
+    def _on_project_selected(self) -> None:
+        pid = self._current_project_id()
+        self.cfg.project_id = pid
+        self.cfg.project_title = self._current_project_title()
+        self.cfg.selected_board_ids = []
+        self.boards = self.storage.get_boards(pid)
+        self._render_boards()
+        api_key, _, _ = load_api_credentials()
+        if api_key:
+            self._refresh_boards_async(pid)
+
+    def _refresh_projects_async(self) -> None:
+        api_key, base_url, _ = load_api_credentials()
+        if not api_key:
+            messagebox.showinfo("Подключение", "Сначала настройте API-ключ в «Подключение (API)».")
+            return
+        target_pid = self._current_project_id()
+        self.refresh_btn.configure(state="disabled")
+        self.status_var.set("Загружаю проекты и доски из YouGile...")
+
+        def worker() -> None:
+            try:
+                conn = YouGileConnector(api_key, base_url)
+                projects = conn.list_projects()
+                pid = target_pid
+                if not any(p.id == pid for p in projects) and projects:
+                    pid = projects[0].id
+                boards = conn.list_boards(pid) if pid else []
+                self.storage.upsert_projects(projects)
+                self.storage.upsert_boards(boards)
+                self.msg_queue.put(("meta_loaded", (projects, boards, pid)))
+            except Exception as exc:  # noqa: BLE001
+                self.msg_queue.put(("meta_error", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _refresh_boards_async(self, project_id: str) -> None:
+        api_key, base_url, _ = load_api_credentials()
+        if not api_key:
+            return
+        self.refresh_btn.configure(state="disabled")
+
+        def worker() -> None:
+            try:
+                conn = YouGileConnector(api_key, base_url)
+                boards = conn.list_boards(project_id)
+                self.storage.upsert_boards(boards)
+                self.msg_queue.put(("boards_loaded", (project_id, boards)))
+            except Exception as exc:  # noqa: BLE001
+                self.msg_queue.put(("meta_error", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _save_current_config(self) -> None:
+        self.cfg.project_id = self._current_project_id()
+        self.cfg.project_title = self._current_project_title()
+        self.cfg.selected_board_ids = [bid for bid, var in self.board_vars.items() if var.get()]
+        self.cfg.reports_dir = self.reports_dir_var.get().strip() or self.cfg.reports_dir
+        self.cfg.include_subtasks = bool(self.include_subtasks_var.get())
+        self.cfg.scan_active_columns = bool(self.scan_active_var.get())
+        save_app_config(self.cfg)
+
+    def _start_report_async(self) -> None:
+        if self.worker_thread and self.worker_thread.is_alive():
+            return
+
+        try:
+            date_from = dt.date.fromisoformat(self.date_from_var.get().strip())
+            date_to = dt.date.fromisoformat(self.date_to_var.get().strip())
+        except ValueError:
+            messagebox.showwarning("Период", "Укажите корректные даты в формате ГГГГ-ММ-ДД.")
+            return
+        if date_from > date_to:
+            messagebox.showwarning("Период", "Начальная дата не может быть позже конечной.")
+            return
+
+        selected_boards = [bid for bid, var in self.board_vars.items() if var.get()]
+        if self.boards and not selected_boards:
+            messagebox.showwarning("Доски", "Отметьте хотя бы одну доску для отчёта.")
+            return
+
+        cache_only = self.mode_var.get() == "cache"
+        api_key, base_url, _ = load_api_credentials()
+        if not cache_only and not api_key:
+            messagebox.showwarning(
+                "Подключение",
+                "Не задан API-ключ YouGile. Нажмите «Подключение (API)» или выберите «Только из кэша».",
+            )
+            return
+
+        self._save_current_config()
+        project_id = self.cfg.project_id
+        out_dir = Path(self.cfg.reports_dir)
+        include_subtasks = self.cfg.include_subtasks
+        scan_active = self.cfg.scan_active_columns
+        delimiter = self.cfg.csv_delimiter
+        decimal_sep = self.cfg.decimal_separator
+        lookback = self.cfg.terminal_lookback_days
+
+        self.cancel_event.clear()
+        self.run_btn.configure(state="disabled")
+        self.cancel_btn.configure(state="normal")
+        self.refresh_btn.configure(state="disabled")
+        self.progress.configure(value=0)
+        self._append_log(
+            f"Старт отчёта: {self.cfg.project_title}, {date_from} — {date_to}, "
+            f"досок: {len(selected_boards)}, режим: {'кэш' if cache_only else 'YouGile API'}."
+        )
+
+        def worker() -> None:
+            try:
+                connector = (
+                    None
+                    if cache_only
+                    else YouGileConnector(
+                        api_key,
+                        base_url,
+                        status_callback=lambda m: self.msg_queue.put(("api_status", m)),
+                    )
+                )
+                result = sync_and_collect(
+                    connector,
+                    self.storage,
+                    project_id,
+                    selected_boards or None,
+                    date_from,
+                    date_to,
+                    cache_only=cache_only,
+                    scan_active_columns=scan_active,
+                    include_subtasks=include_subtasks,
+                    terminal_lookback_days=lookback,
+                    progress_cb=lambda p: self.msg_queue.put(("progress", p)),
+                    cancel_event=self.cancel_event,
+                )
+                files = write_csv_reports(
+                    result.events,
+                    result.snapshots_by_task,
+                    result.users_by_id,
+                    out_dir,
+                    date_from,
+                    date_to,
+                    delimiter=delimiter,
+                    decimal_separator=decimal_sep,
+                )
+                self.msg_queue.put(("report_done", (result, files)))
+            except Exception as exc:  # noqa: BLE001
+                self.msg_queue.put(("report_error", str(exc)))
+
+        self.worker_thread = threading.Thread(target=worker, daemon=True)
+        self.worker_thread.start()
+
+    def _cancel_run(self) -> None:
+        self.cancel_event.set()
+        self.status_var.set("Остановка операции (сохраняю уже загруженные данные)...")
+        self.cancel_btn.configure(state="disabled")
+
+    def _populate_results(self, result: SyncResult) -> None:
+        decimal_sep = self.cfg.decimal_separator
+        for item in self.summary_tree.get_children():
+            self.summary_tree.delete(item)
+        for item in self.events_tree.get_children():
+            self.events_tree.delete(item)
+
+        totals = build_user_totals(result.events)
+        grand_hours = 0.0
+        grand_moves = 0
+        for row in totals:
+            grand_hours += row.total_hours
+            grand_moves += row.status_changes
+            self.summary_tree.insert(
+                "",
+                "end",
+                values=(
+                    row.user_name,
+                    format_number(row.total_hours, decimal_sep),
+                    row.tasks_with_hours,
+                    row.status_changes,
+                    row.total_events,
+                ),
+            )
+
+        for ev in sorted(result.events, key=lambda e: (e.timestamp_ms, e.user_name.lower())):
+            local_dt = dt.datetime.fromtimestamp(ev.timestamp_ms / 1000.0).astimezone()
+            if ev.event_type == "Факт часов":
+                change = f"{format_number(float(ev.old_value), decimal_sep)} → {format_number(float(ev.new_value), decimal_sep)}"
+                hours_txt = format_number(ev.hours_delta, decimal_sep)
+            else:
+                change = f"{ev.old_value} → {ev.new_value}"
+                hours_txt = ""
+            self.events_tree.insert(
+                "",
+                "end",
+                values=(
+                    local_dt.strftime("%d.%m.%Y %H:%M"),
+                    ev.user_name,
+                    ev.event_type,
+                    ev.board_title,
+                    ev.task_code,
+                    ev.task_title,
+                    change,
+                    hours_txt,
+                ),
+            )
+
+        self.totals_label_var.set(
+            f"Итого: {format_number(grand_hours, decimal_sep)} ч | "
+            f"переводов статусов: {grand_moves} | событий: {len(result.events)}"
+        )
+
+    def _sort_treeview(self, tree: ttk.Treeview, col: str, reverse: bool) -> None:
+        rows = [(tree.set(k, col), k) for k in tree.get_children("")]
+
+        def sort_key(pair: tuple[str, str]):
+            val = pair[0].replace(",", ".").strip()
+            try:
+                return (0, float(val))
+            except ValueError:
+                return (1, pair[0].lower())
+
+        rows.sort(key=sort_key, reverse=reverse)
+        for index, (_, k) in enumerate(rows):
+            tree.move(k, "", index)
+        tree.heading(col, command=lambda: self._sort_treeview(tree, col, not reverse))
+
+    def _poll_queue(self) -> None:
+        while True:
+            try:
+                kind, payload = self.msg_queue.get_nowait()
+            except queue.Empty:
+                break
+
+            if kind == "meta_loaded":
+                projects, boards, pid = payload
+                self.projects = projects
+                self.cfg.project_id = pid
+                self._render_projects()
+                self.boards = boards
+                self._render_boards()
+                self.refresh_btn.configure(state="normal")
+                self.status_var.set(f"Загружено проектов: {len(projects)}, досок: {len(boards)}.")
+                self._append_log(f"Метаданные обновлены (проектов: {len(projects)}, досок: {len(boards)}).")
+
+            elif kind == "boards_loaded":
+                pid, boards = payload
+                if pid == self._current_project_id():
+                    self.boards = boards
+                    self._render_boards()
+                self.refresh_btn.configure(state="normal")
+                self.status_var.set(f"Загружено досок: {len(boards)}.")
+
+            elif kind == "meta_error":
+                self.refresh_btn.configure(state="normal")
+                self.status_var.set("Ошибка обновления метаданных.")
+                self._append_log(f"Ошибка метаданных: {payload}")
+
+            elif kind == "api_status":
+                self.status_var.set(str(payload))
+                self._append_log(str(payload))
+
+            elif kind == "progress":
+                p: SyncProgress = payload
+                pct = (p.current / p.total * 100.0) if p.total > 0 else 0.0
+                if p.stage == "meta":
+                    pct = pct * 0.1
+                elif p.stage == "columns":
+                    pct = 10.0 + pct * 0.25
+                elif p.stage == "subtasks":
+                    pct = 35.0 + pct * 0.15
+                elif p.stage == "logs":
+                    pct = 50.0 + pct * 0.48
+                elif p.stage in ("done", "cache"):
+                    pct = 100.0
+                self.progress.configure(value=min(100.0, pct))
+                self.status_var.set(p.message)
+
+            elif kind == "report_done":
+                result, files = payload
+                self.last_report_files = files
+                self._populate_results(result)
+                self.run_btn.configure(state="normal")
+                self.cancel_btn.configure(state="disabled")
+                self.refresh_btn.configure(state="normal")
+                self.open_summary_btn.configure(state="normal")
+                self.open_events_btn.configure(state="normal")
+                self._append_log(f"Сводка CSV: {files.summary_path}")
+                self._append_log(f"Журнал CSV: {files.events_path}")
+                self._append_log(
+                    f"Завершено: событий={len(result.events)}, проверено логов={result.logs_fetched}, вызовов API={result.api_calls}."
+                )
+
+            elif kind == "report_error":
+                self.run_btn.configure(state="normal")
+                self.cancel_btn.configure(state="disabled")
+                self.refresh_btn.configure(state="normal")
+                self.status_var.set("Ошибка формирования отчёта.")
+                self._append_log(f"Ошибка отчёта: {payload}")
+                messagebox.showerror("Ошибка отчёта", str(payload))
+
+        self.root.after(100, self._poll_queue)
+
+    def _open_path(self, path: Path) -> None:
+        if not path.exists():
+            messagebox.showwarning("Файл не найден", f"Путь не существует: {path}")
+            return
+        os.startfile(str(path))  # type: ignore[attr-defined]
+
+    def _open_summary_csv(self) -> None:
+        if self.last_report_files:
+            self._open_path(self.last_report_files.summary_path)
+
+    def _open_events_csv(self) -> None:
+        if self.last_report_files:
+            self._open_path(self.last_report_files.events_path)
+
+    def _open_reports_dir(self) -> None:
+        folder = Path(self.reports_dir_var.get().strip() or self.cfg.reports_dir)
+        folder.mkdir(parents=True, exist_ok=True)
+        self._open_path(folder)
+
+    def _on_close(self) -> None:
+        self.cancel_event.set()
+        self._save_current_config()
+        self.storage.close()
+        self.root.destroy()
+
+
+def main() -> int:
+    root = tk.Tk()
+    TaskReporterApp(root)
+    root.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

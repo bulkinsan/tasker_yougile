@@ -1,0 +1,14 @@
+# Локальные секреты и настройки
+.env
+config.json
+
+# Локальный кэш и выгрузки отчётов
+data/
+reports/
+
+# Служебные файлы Python и сборки PyInstaller
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.spec

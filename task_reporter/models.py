@@ -1,0 +1,95 @@
+"""Общие модели данных TaskReporter (не зависят от конкретного таск-менеджера и UI)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+
+@dataclass(frozen=True)
+class Project:
+    id: str
+    title: str
+
+
+@dataclass(frozen=True)
+class Board:
+    id: str
+    project_id: str
+    title: str
+
+
+@dataclass(frozen=True)
+class Column:
+    id: str
+    board_id: str
+    title: str
+
+
+@dataclass(frozen=True)
+class User:
+    id: str
+    real_name: str
+    email: str = ""
+
+
+@dataclass
+class TaskSnapshot:
+    task_id: str
+    project_id: str
+    code: str
+    title: str
+    board_id: str
+    board_title: str
+    column_id: str
+    column_title: str
+    work_hours: float = 0.0
+    plan_hours: float = 0.0
+    completed: bool = False
+    archived: bool = False
+    created_ts: int = 0
+    completed_ts: int = 0
+    assigned_ids: list[str] = field(default_factory=list)
+    subtask_ids: list[str] = field(default_factory=list)
+    last_seen_ts: int = 0
+    last_log_sync_ts: int = 0
+
+
+@dataclass(frozen=True)
+class ActivityEvent:
+    event_key: str
+    task_id: str
+    project_id: str
+    task_code: str
+    task_title: str
+    board_id: str
+    board_title: str
+    timestamp_ms: int
+    user_id: str
+    user_name: str
+    event_type: str
+    raw_type: str
+    old_value: str
+    new_value: str
+    hours_delta: float | None = None
+
+
+@dataclass(frozen=True)
+class SyncProgress:
+    stage: str
+    current: int
+    total: int
+    message: str
+
+
+@dataclass
+class SyncResult:
+    events: list[ActivityEvent]
+    snapshots_by_task: dict[str, TaskSnapshot]
+    users_by_id: dict[str, User]
+    boards_by_id: dict[str, Board]
+    columns_by_id: dict[str, Column]
+    tasks_scanned: int = 0
+    logs_fetched: int = 0
+    api_calls: int = 0
+    from_cache_only: bool = False
+    cancelled: bool = False

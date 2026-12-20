@@ -1,0 +1,173 @@
+"""Управление локальными путями, API-ключами (.env) и настройками (config.json)."""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+# Корень приложения (папка F:\TaskReporter или каталог рядом с .exe)
+APP_ROOT = Path(__file__).resolve().parent.parent
+ENV_FILE = APP_ROOT / ".env"
+CONFIG_FILE = APP_ROOT / "config.json"
+DATA_DIR = APP_ROOT / "data"
+CACHE_DB_PATH = DATA_DIR / "cache.db"
+DEFAULT_REPORTS_DIR = APP_ROOT / "reports"
+DEFAULT_BASE_URL = "https://yougile.com/api-v2"
+
+# Резервный источник ключа (только чтение): локальный плагин YouGile для Antigravity
+FALLBACK_ENV_FILE = Path.home() / ".gemini" / "config" / "plugins" / "yougile" / ".env"
+
+# Проект по умолчанию для СК_СОПР_1СЗУП
+DEFAULT_PROJECT_ID = "268c2748-0a8d-455a-a04b-a448a2cefa3f"
+DEFAULT_PROJECT_TITLE = "СК_СОПР_1СЗУП"
+
+# Доски, которые по умолчанию исключаются из автовыбора «Рабочие доски»
+EXCLUDED_DEFAULT_BOARDS = ("база знаний", "информация")
+
+
+@dataclass
+class AppConfig:
+    project_id: str = DEFAULT_PROJECT_ID
+    project_title: str = DEFAULT_PROJECT_TITLE
+    selected_board_ids: list[str] = field(default_factory=list)
+    reports_dir: str = str(DEFAULT_REPORTS_DIR)
+    csv_delimiter: str = ";"
+    decimal_separator: str = ","
+    include_subtasks: bool = True
+    scan_active_columns: bool = True
+    terminal_lookback_days: int = 14
+
+
+def parse_env_file(path: Path) -> dict[str, str]:
+    """Читает пары КЛЮЧ=ЗНАЧЕНИЕ из .env, игнорируя комментарии и пустые строки."""
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    try:
+        content = path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return values
+
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        if key:
+            values[key] = val
+    return values
+
+
+def update_env_file(path: Path, updates: dict[str, str]) -> None:
+    """Обновляет указанные ключи в .env, сохраняя комментарии и прочие строки."""
+    existing_lines: list[str] = []
+    if path.is_file():
+        existing_lines = path.read_text(encoding="utf-8-sig").splitlines()
+
+    remaining = dict(updates)
+    new_lines: list[str] = []
+    for line in existing_lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            key = stripped.split("=", 1)[0].strip()
+            if key in remaining:
+                new_lines.append(f"{key}={remaining.pop(key)}")
+                continue
+        new_lines.append(line)
+
+    for key, value in remaining.items():
+        new_lines.append(f"{key}={value}")
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+
+
+def load_api_credentials() -> tuple[str, str, str]:
+    """
+    Возвращает (api_key, base_url, source_label).
+    Порядок поиска ключа:
+    1) переменная окружения YOUGILE_API_KEY;
+    2) локальный F:\\TaskReporter\\.env;
+    3) резервный .env плагина YouGile в профиле пользователя (только чтение).
+    """
+    local_env = parse_env_file(ENV_FILE)
+    fallback_env = parse_env_file(FALLBACK_ENV_FILE)
+
+    api_key = os.environ.get("YOUGILE_API_KEY", "").strip()
+    source = "переменная окружения"
+    if not api_key:
+        api_key = local_env.get("YOUGILE_API_KEY", "").strip()
+        source = str(ENV_FILE)
+    if not api_key:
+        api_key = fallback_env.get("YOUGILE_API_KEY", "").strip()
+        source = f"{FALLBACK_ENV_FILE} (резерв)"
+    if not api_key:
+        source = ""
+
+    base_url = (
+        os.environ.get("YOUGILE_API_BASE_URL", "").strip()
+        or local_env.get("YOUGILE_API_BASE_URL", "").strip()
+        or fallback_env.get("YOUGILE_API_BASE_URL", "").strip()
+        or DEFAULT_BASE_URL
+    ).rstrip("/")
+    return api_key, base_url, source
+
+
+def save_api_credentials(api_key: str, base_url: str = DEFAULT_BASE_URL) -> None:
+    """Сохраняет API-ключ и URL в локальный файл F:\\TaskReporter\\.env."""
+    clean_url = (base_url or DEFAULT_BASE_URL).strip().rstrip("/")
+    update_env_file(
+        ENV_FILE,
+        {
+            "YOUGILE_API_KEY": api_key.strip(),
+            "YOUGILE_API_BASE_URL": clean_url,
+        },
+    )
+
+
+def load_app_config() -> AppConfig:
+    """Загружает настройки интерфейса/отчёта из config.json либо возвращает значения по умолчанию."""
+    if not CONFIG_FILE.is_file():
+        return AppConfig()
+    try:
+        raw: dict[str, Any] = json.loads(CONFIG_FILE.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError):
+        return AppConfig()
+
+    defaults = AppConfig()
+    selected = raw.get("selected_board_ids")
+    return AppConfig(
+        project_id=str(raw.get("project_id") or defaults.project_id),
+        project_title=str(raw.get("project_title") or defaults.project_title),
+        selected_board_ids=[str(x) for x in selected] if isinstance(selected, list) else [],
+        reports_dir=str(raw.get("reports_dir") or defaults.reports_dir),
+        csv_delimiter=str(raw.get("csv_delimiter") or defaults.csv_delimiter),
+        decimal_separator=str(raw.get("decimal_separator") or defaults.decimal_separator),
+        include_subtasks=bool(raw.get("include_subtasks", defaults.include_subtasks)),
+        scan_active_columns=bool(raw.get("scan_active_columns", defaults.scan_active_columns)),
+        terminal_lookback_days=int(
+            raw.get("terminal_lookback_days", defaults.terminal_lookback_days)
+        ),
+    )
+
+
+def save_app_config(cfg: AppConfig) -> None:
+    """Сохраняет настройки в config.json (UTF-8)."""
+    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG_FILE.write_text(
+        json.dumps(asdict(cfg), ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def is_default_working_board(title: str) -> bool:
+    """Возвращает True для рабочих досок проекта (исключая Базу знаний и ИНФОРМАЦИЯ)."""
+    lowered = title.strip().lower()
+    return not any(marker in lowered for marker in EXCLUDED_DEFAULT_BOARDS)
