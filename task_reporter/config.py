@@ -89,6 +89,9 @@ class AppConfig:
     filter_sticker_mode: str = "any"
     filter_sticker_state_ids: list[str] = field(default_factory=list)
     filter_text_query: str = ""
+    filter_title_query: str = ""
+    filter_title_match: str = "contains"
+    filter_assigned_ids: list[str] = field(default_factory=list)
     show_all_company_stickers: bool = False
 
 
@@ -213,6 +216,9 @@ def load_app_config() -> AppConfig:
             [str(x) for x in sticker_states] if isinstance(sticker_states, list) else []
         ),
         filter_text_query=str(raw.get("filter_text_query") or defaults.filter_text_query),
+        filter_title_query=str(raw.get("filter_title_query") or ""),
+        filter_title_match="exact" if raw.get("filter_title_match") == "exact" else "contains",
+        filter_assigned_ids=[str(x) for x in raw.get("filter_assigned_ids", [])] if isinstance(raw.get("filter_assigned_ids"), list) else [],
         show_all_company_stickers=bool(
             raw.get("show_all_company_stickers", defaults.show_all_company_stickers)
         ),

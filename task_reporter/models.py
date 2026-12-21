@@ -56,10 +56,13 @@ class TaskFilter:
     sticker_mode: str = "any"  # "any" | "states" | "missing"
     sticker_state_ids: tuple[str, ...] = ()
     text_query: str = ""
+    title_query: str = ""
+    title_match: str = "contains"
+    assigned_ids: tuple[str, ...] = ()
 
     @property
     def is_active(self) -> bool:
-        return bool(self.sticker_id.strip() or self.text_query.strip())
+        return bool(self.sticker_id.strip() or self.text_query.strip() or self.title_query.strip() or self.assigned_ids)
 
 
 @dataclass

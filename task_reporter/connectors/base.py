@@ -66,6 +66,11 @@ class TaskConnector(ABC):
         """Возвращает справочник стикеров (опционально для коннектора)."""
         return []
 
+    def list_filtered_tasks(self, *, title: str = "", assigned_ids: tuple[str, ...] = (),
+                            cancel_event: threading.Event | None = None) -> list[dict[str, Any]] | None:
+        """Серверный поиск; None означает, что коннектор его не поддерживает."""
+        return None
+
     def list_tasks_by_sticker(
         self,
         sticker_id: str,

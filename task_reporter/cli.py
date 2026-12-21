@@ -126,6 +126,8 @@ def _resolve_task_filter(
     raw_sticker = (args.sticker or "").strip()
     raw_values = (args.sticker_value or "").strip()
     text_query = (args.task_query or "").strip()
+    title_options = dict(title_query=(args.title or "").strip(), title_match=args.title_match,
+                         assigned_ids=tuple(uid.strip() for uid in (args.assignees or "").split(",") if uid.strip()))
 
     if connector is not None and (raw_sticker or args.list_stickers):
         stickers = connector.list_stickers()
@@ -136,7 +138,7 @@ def _resolve_task_filter(
 
     if not raw_sticker:
         suffix = text_query
-        return TaskFilter(text_query=text_query), stickers_by_id, suffix
+        return TaskFilter(text_query=text_query, **title_options), stickers_by_id, suffix or title_options["title_query"]
 
     query_low = raw_sticker.lower()
     matched = [s for s in stickers if s.id.lower() == query_low or s.name.lower() == query_low]
@@ -197,6 +199,7 @@ def _resolve_task_filter(
             sticker_mode=mode,
             sticker_state_ids=tuple(state_ids),
             text_query=text_query,
+            **title_options,
         ),
         stickers_by_id,
         "_".join(suffix_parts),
@@ -209,6 +212,9 @@ def build_parser() -> argparse.ArgumentParser:
         description=f"{APP_NAME} {APP_VERSION} — ежедневный отчёт по часам и статусам YouGile в CSV для Excel.",
     )
     parser.add_argument("--project", help="UUID или часть названия проекта (по умолчанию СК_СОПР_1СЗУП).")
+    parser.add_argument("--title", help="Фильтр по названию задачи (поиск на сервере).")
+    parser.add_argument("--title-match", choices=("contains", "exact"), default="contains", help="Содержит или точное совпадение названия.")
+    parser.add_argument("--assignees", help="UUID исполнителей через запятую (любой из указанных).")
     parser.add_argument(
         "--boards",
         help="Список названий или UUID досок через запятую (по умолчанию — рабочие доски проекта).",

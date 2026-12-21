@@ -218,6 +218,14 @@ def snapshot_matches_filter(
             if not val:
                 return False
 
+    if task_filter.assigned_ids and not set(task_filter.assigned_ids).intersection(snap.assigned_ids):
+        return False
+    title_query = task_filter.title_query.strip().casefold()
+    if title_query:
+        title = snap.title.strip().casefold()
+        matched_title = title == title_query if task_filter.title_match == "exact" else title_query in title
+        if not matched_title:
+            return False
     query = task_filter.text_query.strip().lower()
     if query:
         haystack = f"{snap.code} {snap.title}".lower()
@@ -255,6 +263,13 @@ def resolve_filtered_task_ids(
                 continue
             for sub_id in parent.subtask_ids:
                 sid = str(sub_id).strip()
+                if task_filter.title_query or task_filter.assigned_ids:
+                    child = snapshots_by_task.get(sid)
+                    if child is None or not snapshot_matches_filter(
+                        child, TaskFilter(title_query=task_filter.title_query,
+                                          title_match=task_filter.title_match,
+                                          assigned_ids=task_filter.assigned_ids), stickers_by_id):
+                        continue
                 if sid and sid not in matched:
                     matched.add(sid)
                     queue.append(sid)
@@ -549,7 +564,34 @@ def sync_and_collect(
         active_filter and active_filter.sticker_id and active_filter.sticker_mode != "missing"
     )
 
-    if not cancelled and use_sticker_fast_path and active_filter is not None:
+    filtered_raw = None
+    if not cancelled and active_filter and (active_filter.title_query or active_filter.assigned_ids):
+        emit("columns", 0, 1, "Поиск задач по названию и исполнителям на сервере...")
+        try:
+            filtered_raw = connector.list_filtered_tasks(
+                title=active_filter.title_query.strip(), assigned_ids=active_filter.assigned_ids,
+                cancel_event=cancel_event,
+            )
+        except InterruptedError:
+            cancelled = True
+
+    if not cancelled and filtered_raw is not None:
+        tasks_scanned += len(filtered_raw)
+        for raw_task in filtered_raw:
+            if str(raw_task.get("columnId") or "") not in selected_column_ids:
+                continue
+            tid = str(raw_task.get("id") or "")
+            if not tid:
+                continue
+            snap = build_snapshot(raw_task, project_id=project_id, columns_by_id=columns_by_id,
+                                  boards_by_id=boards_by_id, now_ms=now_ms,
+                                  prev_snapshot=prev_snapshots.get(tid))
+            if snapshot_matches_filter(snap, active_filter, stickers_by_id):
+                current_by_id[tid] = snap
+                storage.upsert_snapshot(snap)
+        emit("columns", 1, 1, f"Найдено подходящих задач: {len(current_by_id)}.")
+
+    elif not cancelled and use_sticker_fast_path and active_filter is not None:
         state_targets: list[str | None]
         if active_filter.sticker_state_ids:
             state_targets = [s for s in active_filter.sticker_state_ids if s]
@@ -665,7 +707,7 @@ def sync_and_collect(
                 for s in current_by_id.values()
                 if snapshot_matches_filter(s, active_filter, stickers_by_id)
             ]
-            if active_filter.sticker_id:
+            if active_filter.sticker_id or active_filter.title_query or active_filter.assigned_ids:
                 # При явном фильтре по стикеру опрашиваем все отобранные задачи (включая завершённые),
                 # если они новые, изменились или ещё не синкались после конца периода.
                 for snap in filtered_snaps:
@@ -734,6 +776,11 @@ def sync_and_collect(
                     prev_snapshot=prev,
                 )
                 current_by_id[sub_id] = sub_snap
+                if active_filter and (active_filter.title_query or active_filter.assigned_ids):
+                    if not snapshot_matches_filter(sub_snap, TaskFilter(
+                        title_query=active_filter.title_query, title_match=active_filter.title_match,
+                        assigned_ids=active_filter.assigned_ids), stickers_by_id):
+                        continue
                 storage.upsert_snapshot(sub_snap)
                 if sub_snap.task_id not in candidate_ids:
                     if (

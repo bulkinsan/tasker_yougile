@@ -477,6 +477,77 @@ class ConnectionDialog(tk.Toplevel):
         self.destroy()
 
 
+class AssigneeDropdown(tk.Toplevel):
+    """Выпадающий список исполнителей с поиском и независимыми флажками."""
+
+    def __init__(self, parent, anchor, users, selected_ids, on_apply):
+        super().__init__(parent)
+        self.transient(parent)
+        self.title("Исполнители")
+        self.geometry(f"360x410+{anchor.winfo_rootx()}+{anchor.winfo_rooty() + anchor.winfo_height()}")
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.users = sorted(users.values(), key=lambda u: u.real_name.casefold())
+        self.variables = {u.id: tk.BooleanVar(value=u.id in selected_ids) for u in self.users}
+        # Сохраняем выбранные ID, даже если сотрудника больше нет в справочнике.
+        self.unknown_ids = set(selected_ids) - set(self.variables)
+        self.search = tk.StringVar()
+        entry = ttk.Entry(self, textvariable=self.search)
+        entry.pack(fill="x", padx=8, pady=8)
+        self.search.trace_add("write", lambda *_: self.render())
+        self.select_all = tk.BooleanVar()
+        ttk.Checkbutton(self, text="Выбрать всех в результатах поиска", variable=self.select_all,
+                        command=self.toggle_visible).pack(anchor="w", padx=8)
+        area = ttk.Frame(self)
+        area.pack(fill="both", expand=True, padx=8, pady=6)
+        self.canvas = tk.Canvas(area, highlightthickness=0)
+        scroll = ttk.Scrollbar(area, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.inner = ttk.Frame(self.canvas)
+        self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self.inner.bind("<Configure>", lambda _e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        buttons = ttk.Frame(self)
+        buttons.pack(fill="x", padx=8, pady=8)
+
+        def apply(all_users=False):
+            chosen = [] if all_users else sorted(self.unknown_ids | {uid for uid, v in self.variables.items() if v.get()})
+            if not all_users and not chosen:
+                messagebox.showwarning("Исполнители", "Выберите исполнителя или нажмите «Все исполнители».", parent=self)
+                return
+            on_apply(chosen)
+            self.destroy()
+
+        ttk.Button(buttons, text="Все исполнители", command=lambda: apply(True)).pack(side="left")
+        ttk.Button(buttons, text="Применить", command=apply).pack(side="right")
+        self.render()
+        entry.focus_set()
+        self.grab_set()
+
+    def visible_users(self):
+        query = self.search.get().strip().casefold()
+        return [u for u in self.users if query in u.real_name.casefold()]
+
+    def render(self):
+        for child in self.inner.winfo_children():
+            child.destroy()
+        users = self.visible_users()
+        self.select_all.set(bool(users) and all(self.variables[u.id].get() for u in users))
+        for user in users:
+            ttk.Checkbutton(self.inner, text=user.real_name or user.id, variable=self.variables[user.id],
+                            command=self.update_select_all).pack(anchor="w")
+        if not users:
+            ttk.Label(self.inner, text="Исполнители не найдены").pack(anchor="w")
+
+    def update_select_all(self):
+        users = self.visible_users()
+        self.select_all.set(bool(users) and all(self.variables[u.id].get() for u in users))
+
+    def toggle_visible(self):
+        for user in self.visible_users():
+            self.variables[user.id].set(self.select_all.get())
+
+
 class TaskReporterApp:
     """Главное окно TaskReporter."""
 
@@ -691,11 +762,24 @@ class TaskReporterApp:
         f_row2 = ttk.Frame(filter_frame)
         f_row2.pack(fill="x")
 
-        ttk.Label(f_row2, text="Код / название:").pack(side="left")
-        self.filter_text_var = tk.StringVar(value=self.cfg.filter_text_query)
-        ttk.Entry(f_row2, textvariable=self.filter_text_var, width=32).pack(
-            side="left", padx=(6, 16)
-        )
+        ttk.Label(f_row2, text="Название:").pack(side="left")
+        self.filter_text_var = tk.StringVar(value=self.cfg.filter_title_query or self.cfg.filter_text_query)
+        self.title_match_var = tk.StringVar(value="Точное совпадение" if self.cfg.filter_title_match == "exact" else "Содержит")
+        ttk.Combobox(f_row2, textvariable=self.title_match_var, values=("Содержит", "Точное совпадение"),
+                     state="readonly", width=19).pack(side="left", padx=6)
+        title_entry = ttk.Entry(f_row2, textvariable=self.filter_text_var, width=32)
+        title_entry.pack(side="left", padx=(0, 16))
+        title_entry.bind("<FocusOut>", lambda _e: self._save_current_config())
+
+        self.selected_assigned_ids = list(self.cfg.filter_assigned_ids)
+        f_row3 = ttk.Frame(filter_frame)
+        f_row3.pack(fill="x", pady=(6, 0))
+        ttk.Label(f_row3, text="Исполнители:").pack(side="left")
+        self.assignee_button = ttk.Button(f_row3, command=self._open_assignees)
+        self.assignee_button.pack(side="left", padx=6)
+        self._update_assignee_label()
+        self.refresh_users_btn = ttk.Button(f_row3, text="Обновить список", command=self._refresh_users_async)
+        self.refresh_users_btn.pack(side="left")
 
         self.show_all_stickers_var = tk.BooleanVar(value=self.cfg.show_all_company_stickers)
         ttk.Checkbutton(
@@ -1028,14 +1112,50 @@ class TaskReporterApp:
 
     def _reset_task_filter(self) -> None:
         self.filter_text_var.set("")
+        self.title_match_var.set("Содержит")
+        self.selected_assigned_ids = []
+        self._update_assignee_label()
         self.sticker_combo.current(0)
         self._render_sticker_states()
+        self._save_current_config()
+
+    def _update_assignee_label(self) -> None:
+        users = self.storage.get_users_map()
+        names = [users[uid].real_name if uid in users else uid[:8] for uid in self.selected_assigned_ids]
+        label = "Все исполнители" if not names else (names[0] if len(names) == 1 else f"Выбрано: {len(names)}")
+        self.assignee_button.configure(text=label + " ▾")
+
+    def _open_assignees(self) -> None:
+        def apply(ids):
+            self.selected_assigned_ids = ids
+            self._update_assignee_label()
+            self._save_current_config()
+        AssigneeDropdown(self.root, self.assignee_button, self.storage.get_users_map(),
+                         self.selected_assigned_ids, apply)
+
+    def _refresh_users_async(self) -> None:
+        key, url, _ = load_api_credentials()
+        if not key:
+            messagebox.showinfo("Исполнители", "Сначала настройте подключение к YouGile.")
+            return
+        self.refresh_users_btn.configure(state="disabled")
+        project_id = self._current_project_id()
+        def worker():
+            try:
+                users = YouGileConnector(key, url).list_users(project_id)
+                self.storage.upsert_users(users)
+                self.msg_queue.put(("users_loaded", len(users)))
+            except Exception as exc:
+                self.msg_queue.put(("users_error", str(exc)))
+        threading.Thread(target=worker, daemon=True).start()
 
     def _build_task_filter(self) -> TaskFilter:
         sticker = self._selected_sticker()
-        text_query = self.filter_text_var.get().strip()
+        title_options = dict(title_query=self.filter_text_var.get().strip(),
+                             title_match="exact" if self.title_match_var.get() == "Точное совпадение" else "contains",
+                             assigned_ids=tuple(self.selected_assigned_ids))
         if sticker is None:
-            return TaskFilter(text_query=text_query)
+            return TaskFilter(**title_options)
         idx = self.sticker_state_combo.current()
         mode = "any"
         state_ids: tuple[str, ...] = ()
@@ -1048,7 +1168,7 @@ class TaskReporterApp:
             sticker_id=sticker.id,
             sticker_mode=mode,
             sticker_state_ids=state_ids,
-            text_query=text_query,
+            **title_options,
         )
 
     def _describe_filter_and_suffix(self, task_filter: TaskFilter) -> tuple[str, str]:
@@ -1076,6 +1196,15 @@ class TaskReporterApp:
         if task_filter.text_query:
             parts.append(f"поиск «{task_filter.text_query}»")
             suffix_parts.append(task_filter.text_query)
+        if task_filter.title_query:
+            mode = "равно" if task_filter.title_match == "exact" else "содержит"
+            parts.append(f"название {mode} «{task_filter.title_query}»")
+            suffix_parts.append(task_filter.title_query)
+        if task_filter.assigned_ids:
+            users = self.storage.get_users_map()
+            names = [users[uid].real_name if uid in users else uid[:8] for uid in task_filter.assigned_ids]
+            parts.append("исполнители: " + ", ".join(names))
+            suffix_parts.extend(names)
         return ", ".join(parts), "_".join(suffix_parts)
 
     def _apply_preset(self, preset: str) -> None:
@@ -1171,6 +1300,7 @@ class TaskReporterApp:
                     pid = projects[0].id
                 boards = conn.list_boards(pid) if pid else []
                 stickers = conn.list_stickers()
+                self.storage.upsert_users(conn.list_users(pid))
                 self.storage.upsert_projects(projects)
                 self.storage.upsert_boards(boards)
                 if stickers:
@@ -1210,6 +1340,9 @@ class TaskReporterApp:
         self.cfg.filter_sticker_mode = task_filter.sticker_mode
         self.cfg.filter_sticker_state_ids = list(task_filter.sticker_state_ids)
         self.cfg.filter_text_query = task_filter.text_query
+        self.cfg.filter_title_query = task_filter.title_query
+        self.cfg.filter_title_match = task_filter.title_match
+        self.cfg.filter_assigned_ids = list(task_filter.assigned_ids)
         self.cfg.show_all_company_stickers = bool(self.show_all_stickers_var.get())
         save_app_config(self.cfg)
 
@@ -1390,7 +1523,13 @@ class TaskReporterApp:
             except queue.Empty:
                 break
 
-            if kind == "meta_loaded":
+            if kind in ("users_loaded", "users_error"):
+                self.refresh_users_btn.configure(state="normal")
+                self._update_assignee_label()
+                self._append_log(f"Загружено исполнителей: {payload}" if kind == "users_loaded" else f"Ошибка загрузки исполнителей: {payload}")
+
+            elif kind == "meta_loaded":
+                self._update_assignee_label()
                 projects, boards, pid, stickers = payload
                 curr_filter = self._build_task_filter()
                 self.projects = projects
