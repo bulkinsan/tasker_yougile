@@ -14,6 +14,8 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from task_reporter import APP_VERSION
+from task_reporter.config import resolve_app_paths
 from task_reporter.connectors.base import TaskConnector
 from task_reporter.gui import (
     compute_period_preset,
@@ -706,6 +708,63 @@ class TaskReporterCoreTests(unittest.TestCase):
                 self.assertIn("st_sprint", result.stickers_by_id)
             finally:
                 db.close()
+
+    def test_resolve_app_paths_modes(self) -> None:
+        self.assertEqual(APP_VERSION, "1.1.0")
+        fake_mod = Path(r"F:\TaskReporter\task_reporter\config.py")
+        fake_home = Path(r"C:\Users\Alice")
+        fake_local = Path(r"C:\Users\Alice\AppData\Local")
+
+        # 1. Запуск из исходников
+        app_root, user_dir, reports_dir = resolve_app_paths(
+            frozen=False,
+            executable=Path(r"C:\Python314\python.exe"),
+            module_file=fake_mod,
+            local_app_data=fake_local,
+            home_dir=fake_home,
+        )
+        self.assertEqual(app_root, fake_mod.resolve().parent.parent)
+        self.assertEqual(user_dir, app_root)
+        self.assertEqual(reports_dir, app_root / "reports")
+
+        # 2. Переносной .exe (portable)
+        portable_exe = Path(r"D:\Tools\TaskReporter\TaskReporter.exe")
+        app_root, user_dir, reports_dir = resolve_app_paths(
+            frozen=True,
+            executable=portable_exe,
+            module_file=fake_mod,
+            local_app_data=fake_local,
+            home_dir=fake_home,
+            is_installed=False,
+        )
+        self.assertEqual(app_root, portable_exe.resolve().parent)
+        self.assertEqual(user_dir, app_root)
+        self.assertEqual(reports_dir, app_root / "reports")
+
+        # 3. Установленная версия
+        installed_exe = Path(r"C:\Users\Alice\AppData\Local\Programs\TaskReporter\TaskReporter.exe")
+        app_root, user_dir, reports_dir = resolve_app_paths(
+            frozen=True,
+            executable=installed_exe,
+            module_file=fake_mod,
+            local_app_data=fake_local,
+            home_dir=fake_home,
+            is_installed=True,
+        )
+        self.assertEqual(app_root, installed_exe.resolve().parent)
+        self.assertEqual(user_dir, fake_local / "TaskReporter")
+        self.assertEqual(reports_dir, fake_home / "Documents" / "TaskReporter")
+
+    def test_installer_iss_utf8_bom_and_crlf(self) -> None:
+        iss_path = ROOT / "installer" / "TaskReporter.iss"
+        self.assertTrue(iss_path.is_file(), f"Не найден {iss_path}")
+        raw = iss_path.read_bytes()
+        self.assertTrue(raw.startswith(b"\xef\xbb\xbf"), "TaskReporter.iss должен иметь UTF-8 BOM")
+        self.assertIn(b"\r\n", raw)
+        self.assertNotIn(b"\n", raw.replace(b"\r\n", b""))
+        text = raw.decode("utf-8-sig")
+        self.assertIn("TaskReporter.exe", text)
+        self.assertIn(".installed", text)
 
 
 if __name__ == "__main__":

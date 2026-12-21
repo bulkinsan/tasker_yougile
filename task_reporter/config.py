@@ -4,17 +4,63 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-# Корень приложения (папка F:\TaskReporter или каталог рядом с .exe)
-APP_ROOT = Path(__file__).resolve().parent.parent
-ENV_FILE = APP_ROOT / ".env"
-CONFIG_FILE = APP_ROOT / "config.json"
-DATA_DIR = APP_ROOT / "data"
+
+def resolve_app_paths(
+    *,
+    frozen: bool,
+    executable: Path,
+    module_file: Path,
+    local_app_data: Path | None = None,
+    home_dir: Path | None = None,
+    is_installed: bool | None = None,
+) -> tuple[Path, Path, Path]:
+    """
+    Возвращает кортеж (app_root, user_data_dir, default_reports_dir).
+    - Из исходников (frozen=False): всё хранится в корне репозитория (обратная совместимость).
+    - Переносной .exe (portable): настройки, кэш и отчёты лежат рядом с TaskReporter.exe.
+    - Установленная версия (маркер .installed / Program Files / нет прав записи):
+      настройки и кэш — в %LOCALAPPDATA%\\TaskReporter, отчёты — в Документы\\TaskReporter.
+    """
+    if not frozen:
+        app_root = module_file.resolve().parent.parent
+        return app_root, app_root, app_root / "reports"
+
+    app_root = executable.resolve().parent
+    home = home_dir if home_dir is not None else Path.home()
+
+    if is_installed is None:
+        lowered = str(app_root).lower()
+        is_installed = (
+            (app_root / ".installed").is_file()
+            or "program files" in lowered
+            or not os.access(app_root, os.W_OK)
+        )
+
+    if is_installed:
+        env_local = os.environ.get("LOCALAPPDATA", "").strip()
+        base_local = local_app_data if local_app_data is not None else (Path(env_local) if env_local else home)
+        user_data_dir = base_local / "TaskReporter"
+        default_reports_dir = home / "Documents" / "TaskReporter"
+        return app_root, user_data_dir, default_reports_dir
+
+    return app_root, app_root, app_root / "reports"
+
+
+# Корень приложения и каталоги данных (поддерживает запуск из исходников, portable .exe и установщика)
+APP_ROOT, USER_DATA_DIR, DEFAULT_REPORTS_DIR = resolve_app_paths(
+    frozen=bool(getattr(sys, "frozen", False)),
+    executable=Path(sys.executable),
+    module_file=Path(__file__),
+)
+ENV_FILE = USER_DATA_DIR / ".env"
+CONFIG_FILE = USER_DATA_DIR / "config.json"
+DATA_DIR = USER_DATA_DIR / "data"
 CACHE_DB_PATH = DATA_DIR / "cache.db"
-DEFAULT_REPORTS_DIR = APP_ROOT / "reports"
 DEFAULT_BASE_URL = "https://yougile.com/api-v2"
 
 # Резервный источник ключа (только чтение): локальный плагин YouGile для Antigravity
