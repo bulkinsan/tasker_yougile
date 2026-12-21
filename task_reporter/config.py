@@ -39,6 +39,11 @@ class AppConfig:
     include_subtasks: bool = True
     scan_active_columns: bool = True
     terminal_lookback_days: int = 14
+    filter_sticker_id: str = ""
+    filter_sticker_mode: str = "any"
+    filter_sticker_state_ids: list[str] = field(default_factory=list)
+    filter_text_query: str = ""
+    show_all_company_stickers: bool = False
 
 
 def parse_env_file(path: Path) -> dict[str, str]:
@@ -143,6 +148,7 @@ def load_app_config() -> AppConfig:
 
     defaults = AppConfig()
     selected = raw.get("selected_board_ids")
+    sticker_states = raw.get("filter_sticker_state_ids")
     return AppConfig(
         project_id=str(raw.get("project_id") or defaults.project_id),
         project_title=str(raw.get("project_title") or defaults.project_title),
@@ -154,6 +160,15 @@ def load_app_config() -> AppConfig:
         scan_active_columns=bool(raw.get("scan_active_columns", defaults.scan_active_columns)),
         terminal_lookback_days=int(
             raw.get("terminal_lookback_days", defaults.terminal_lookback_days)
+        ),
+        filter_sticker_id=str(raw.get("filter_sticker_id") or defaults.filter_sticker_id),
+        filter_sticker_mode=str(raw.get("filter_sticker_mode") or defaults.filter_sticker_mode),
+        filter_sticker_state_ids=(
+            [str(x) for x in sticker_states] if isinstance(sticker_states, list) else []
+        ),
+        filter_text_query=str(raw.get("filter_text_query") or defaults.filter_text_query),
+        show_all_company_stickers=bool(
+            raw.get("show_all_company_stickers", defaults.show_all_company_stickers)
         ),
     )
 

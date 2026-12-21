@@ -16,6 +16,7 @@ class Board:
     id: str
     project_id: str
     title: str
+    custom_sticker_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,35 @@ class User:
     id: str
     real_name: str
     email: str = ""
+
+
+@dataclass(frozen=True)
+class StickerState:
+    id: str
+    sticker_id: str
+    name: str
+    begin_ts: int = 0
+    end_ts: int = 0
+
+
+@dataclass(frozen=True)
+class Sticker:
+    id: str
+    name: str
+    kind: str = "string"
+    states: tuple[StickerState, ...] = ()
+
+
+@dataclass(frozen=True)
+class TaskFilter:
+    sticker_id: str = ""
+    sticker_mode: str = "any"  # "any" | "states" | "missing"
+    sticker_state_ids: tuple[str, ...] = ()
+    text_query: str = ""
+
+    @property
+    def is_active(self) -> bool:
+        return bool(self.sticker_id.strip() or self.text_query.strip())
 
 
 @dataclass
@@ -50,6 +80,7 @@ class TaskSnapshot:
     completed_ts: int = 0
     assigned_ids: list[str] = field(default_factory=list)
     subtask_ids: list[str] = field(default_factory=list)
+    stickers: dict[str, str] = field(default_factory=dict)
     last_seen_ts: int = 0
     last_log_sync_ts: int = 0
 
@@ -88,6 +119,7 @@ class SyncResult:
     users_by_id: dict[str, User]
     boards_by_id: dict[str, Board]
     columns_by_id: dict[str, Column]
+    stickers_by_id: dict[str, Sticker] = field(default_factory=dict)
     tasks_scanned: int = 0
     logs_fetched: int = 0
     api_calls: int = 0

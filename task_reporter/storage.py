@@ -6,7 +6,16 @@ import json
 import sqlite3
 from pathlib import Path
 
-from .models import ActivityEvent, Board, Column, Project, TaskSnapshot, User
+from .models import (
+    ActivityEvent,
+    Board,
+    Column,
+    Project,
+    Sticker,
+    StickerState,
+    TaskSnapshot,
+    User,
+)
 
 
 class CacheStorage:
@@ -33,8 +42,26 @@ class CacheStorage:
             CREATE TABLE IF NOT EXISTS meta_boards (
                 id TEXT PRIMARY KEY,
                 project_id TEXT NOT NULL,
-                title TEXT NOT NULL
+                title TEXT NOT NULL,
+                custom_stickers_json TEXT NOT NULL DEFAULT '[]'
             );
+
+            CREATE TABLE IF NOT EXISTS meta_stickers (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'string'
+            );
+
+            CREATE TABLE IF NOT EXISTS meta_sticker_states (
+                id TEXT PRIMARY KEY,
+                sticker_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                begin_ts INTEGER NOT NULL DEFAULT 0,
+                end_ts INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_meta_sticker_states_sticker
+                ON meta_sticker_states (sticker_id);
 
             CREATE TABLE IF NOT EXISTS meta_columns (
                 id TEXT PRIMARY KEY,
@@ -65,6 +92,7 @@ class CacheStorage:
                 completed_ts INTEGER NOT NULL DEFAULT 0,
                 assigned_json TEXT NOT NULL DEFAULT '[]',
                 subtasks_json TEXT NOT NULL DEFAULT '[]',
+                stickers_json TEXT NOT NULL DEFAULT '{}',
                 last_seen_ts INTEGER NOT NULL DEFAULT 0,
                 last_log_sync_ts INTEGER NOT NULL DEFAULT 0
             );
@@ -88,7 +116,26 @@ class CacheStorage:
                 ON task_events (task_id, timestamp_ms);
             """
         )
+        self._migrate_schema()
         self._conn.commit()
+
+    def _migrate_schema(self) -> None:
+        """Мягко добавляет новые колонки в ранее созданную БД data/cache.db."""
+        snap_cols = {
+            r["name"] for r in self._conn.execute("PRAGMA table_info(task_snapshots)").fetchall()
+        }
+        if "stickers_json" not in snap_cols:
+            self._conn.execute(
+                "ALTER TABLE task_snapshots ADD COLUMN stickers_json TEXT NOT NULL DEFAULT '{}'"
+            )
+
+        board_cols = {
+            r["name"] for r in self._conn.execute("PRAGMA table_info(meta_boards)").fetchall()
+        }
+        if "custom_stickers_json" not in board_cols:
+            self._conn.execute(
+                "ALTER TABLE meta_boards ADD COLUMN custom_stickers_json TEXT NOT NULL DEFAULT '[]'"
+            )
 
     def upsert_projects(self, projects: list[Project]) -> None:
         self._conn.executemany(
@@ -104,18 +151,94 @@ class CacheStorage:
 
     def upsert_boards(self, boards: list[Board]) -> None:
         self._conn.executemany(
-            "INSERT INTO meta_boards(id, project_id, title) VALUES(?, ?, ?) "
-            "ON CONFLICT(id) DO UPDATE SET project_id=excluded.project_id, title=excluded.title",
-            [(b.id, b.project_id, b.title) for b in boards],
+            "INSERT INTO meta_boards(id, project_id, title, custom_stickers_json) VALUES(?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET "
+            "project_id=excluded.project_id, title=excluded.title, "
+            "custom_stickers_json=excluded.custom_stickers_json",
+            [
+                (b.id, b.project_id, b.title, json.dumps(list(b.custom_sticker_ids), ensure_ascii=False))
+                for b in boards
+            ],
         )
         self._conn.commit()
 
     def get_boards(self, project_id: str) -> list[Board]:
         rows = self._conn.execute(
-            "SELECT id, project_id, title FROM meta_boards WHERE project_id=? ORDER BY title",
+            "SELECT id, project_id, title, custom_stickers_json FROM meta_boards "
+            "WHERE project_id=? ORDER BY title",
             (project_id,),
         ).fetchall()
-        return [Board(id=r["id"], project_id=r["project_id"], title=r["title"]) for r in rows]
+        result: list[Board] = []
+        for r in rows:
+            try:
+                raw_custom = json.loads(r["custom_stickers_json"] or "[]")
+            except json.JSONDecodeError:
+                raw_custom = []
+            custom_ids = (
+                tuple(str(x) for x in raw_custom if x) if isinstance(raw_custom, list) else ()
+            )
+            result.append(
+                Board(
+                    id=r["id"],
+                    project_id=r["project_id"],
+                    title=r["title"],
+                    custom_sticker_ids=custom_ids,
+                )
+            )
+        return result
+
+    def upsert_stickers(self, stickers: list[Sticker]) -> None:
+        for sticker in stickers:
+            self._conn.execute(
+                "INSERT INTO meta_stickers(id, name, kind) VALUES(?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET name=excluded.name, kind=excluded.kind",
+                (sticker.id, sticker.name, sticker.kind),
+            )
+            self._conn.execute("DELETE FROM meta_sticker_states WHERE sticker_id=?", (sticker.id,))
+            if sticker.states:
+                self._conn.executemany(
+                    "INSERT INTO meta_sticker_states(id, sticker_id, name, begin_ts, end_ts) "
+                    "VALUES(?, ?, ?, ?, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET "
+                    "sticker_id=excluded.sticker_id, name=excluded.name, "
+                    "begin_ts=excluded.begin_ts, end_ts=excluded.end_ts",
+                    [
+                        (st.id, sticker.id, st.name, st.begin_ts, st.end_ts)
+                        for st in sticker.states
+                    ],
+                )
+        self._conn.commit()
+
+    def get_stickers(self) -> list[Sticker]:
+        sticker_rows = self._conn.execute(
+            "SELECT id, name, kind FROM meta_stickers ORDER BY name"
+        ).fetchall()
+        state_rows = self._conn.execute(
+            "SELECT id, sticker_id, name, begin_ts, end_ts FROM meta_sticker_states"
+        ).fetchall()
+        states_by_sticker: dict[str, list[StickerState]] = {}
+        for sr in state_rows:
+            states_by_sticker.setdefault(sr["sticker_id"], []).append(
+                StickerState(
+                    id=sr["id"],
+                    sticker_id=sr["sticker_id"],
+                    name=sr["name"],
+                    begin_ts=int(sr["begin_ts"] or 0),
+                    end_ts=int(sr["end_ts"] or 0),
+                )
+            )
+        return [
+            Sticker(
+                id=r["id"],
+                name=r["name"],
+                kind=r["kind"] or "string",
+                states=tuple(states_by_sticker.get(r["id"], [])),
+            )
+            for r in sticker_rows
+        ]
+
+    def get_stickers_map(self) -> dict[str, Sticker]:
+        return {s.id: s for s in self.get_stickers()}
 
     def upsert_columns(self, columns: list[Column]) -> None:
         self._conn.executemany(
@@ -163,6 +286,19 @@ class CacheStorage:
                 subtasks = json.loads(r["subtasks_json"] or "[]")
             except json.JSONDecodeError:
                 subtasks = []
+            try:
+                raw_stickers = json.loads(r["stickers_json"] or "{}")
+            except json.JSONDecodeError:
+                raw_stickers = {}
+            stickers = (
+                {
+                    str(k).strip(): str(v).strip()
+                    for k, v in raw_stickers.items()
+                    if k and v is not None and str(v).strip()
+                }
+                if isinstance(raw_stickers, dict)
+                else {}
+            )
             result[r["task_id"]] = TaskSnapshot(
                 task_id=r["task_id"],
                 project_id=r["project_id"],
@@ -180,6 +316,7 @@ class CacheStorage:
                 completed_ts=int(r["completed_ts"] or 0),
                 assigned_ids=[str(x) for x in assigned],
                 subtask_ids=[str(x) for x in subtasks],
+                stickers=stickers,
                 last_seen_ts=int(r["last_seen_ts"] or 0),
                 last_log_sync_ts=int(r["last_log_sync_ts"] or 0),
             )
@@ -191,9 +328,9 @@ class CacheStorage:
             INSERT INTO task_snapshots (
                 task_id, project_id, board_id, board_title, column_id, column_title,
                 code, title, work_hours, plan_hours, completed, archived,
-                created_ts, completed_ts, assigned_json, subtasks_json,
+                created_ts, completed_ts, assigned_json, subtasks_json, stickers_json,
                 last_seen_ts, last_log_sync_ts
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(task_id) DO UPDATE SET
                 project_id=excluded.project_id,
                 board_id=excluded.board_id,
@@ -210,6 +347,7 @@ class CacheStorage:
                 completed_ts=excluded.completed_ts,
                 assigned_json=excluded.assigned_json,
                 subtasks_json=excluded.subtasks_json,
+                stickers_json=excluded.stickers_json,
                 last_seen_ts=excluded.last_seen_ts,
                 last_log_sync_ts=MAX(task_snapshots.last_log_sync_ts, excluded.last_log_sync_ts)
             """,
@@ -230,6 +368,7 @@ class CacheStorage:
                 snap.completed_ts,
                 json.dumps(snap.assigned_ids, ensure_ascii=False),
                 json.dumps(snap.subtask_ids, ensure_ascii=False),
+                json.dumps(snap.stickers, ensure_ascii=False),
                 snap.last_seen_ts,
                 snap.last_log_sync_ts,
             ),
@@ -281,7 +420,10 @@ class CacheStorage:
         end_ts_ms: int,
         *,
         board_ids: set[str] | None = None,
+        task_ids: set[str] | None = None,
     ) -> list[ActivityEvent]:
+        if task_ids is not None and not task_ids:
+            return []
         rows = self._conn.execute(
             """
             SELECT
@@ -305,6 +447,8 @@ class CacheStorage:
 
         events: list[ActivityEvent] = []
         for r in rows:
+            if task_ids is not None and r["task_id"] not in task_ids:
+                continue
             bid = r["board_id"]
             if board_ids is not None and bid and bid not in board_ids:
                 continue

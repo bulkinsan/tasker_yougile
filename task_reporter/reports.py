@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import csv
 import datetime as dt
+import re
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
-from .models import ActivityEvent, TaskSnapshot, User
+from .models import ActivityEvent, Sticker, TaskSnapshot, User
+from .sync import format_task_stickers
 
 
 @dataclass(frozen=True)
@@ -95,6 +97,14 @@ def build_user_totals(events: list[ActivityEvent]) -> list[UserTotalRow]:
     return rows
 
 
+def _sanitize_file_suffix(raw_suffix: str) -> str:
+    """Очищает суффикс имени CSV-файла от символов, запрещённых в Windows."""
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", raw_suffix.strip())
+    cleaned = re.sub(r"\s+", "_", cleaned)
+    cleaned = re.sub(r"_+", "_", cleaned).strip("._- ")
+    return cleaned[:48]
+
+
 def write_csv_reports(
     events: list[ActivityEvent],
     snapshots_by_task: dict[str, TaskSnapshot],
@@ -105,15 +115,20 @@ def write_csv_reports(
     *,
     delimiter: str = ";",
     decimal_separator: str = ",",
+    stickers_by_id: dict[str, Sticker] | None = None,
+    file_suffix: str = "",
 ) -> ReportFiles:
     """Генерирует два Excel-совместимых CSV-файла: детальный журнал и сводку."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     period_tag = format_period_label(date_from, date_to)
     period_human = _format_period_human(date_from, date_to)
+    safe_suffix = _sanitize_file_suffix(file_suffix)
+    name_tail = f"{period_tag}_{safe_suffix}" if safe_suffix else period_tag
 
-    events_path = out_dir / f"yougile_events_{period_tag}.csv"
-    summary_path = out_dir / f"yougile_summary_{period_tag}.csv"
+    events_path = out_dir / f"yougile_events_{name_tail}.csv"
+    summary_path = out_dir / f"yougile_summary_{name_tail}.csv"
+    sticker_catalog = stickers_by_id or {}
 
     sorted_events = sorted(events, key=lambda e: (e.timestamp_ms, e.user_name.lower(), e.task_code))
 
@@ -137,6 +152,7 @@ def write_csv_reports(
                 "План часов",
                 "Исполнители задачи",
                 "ID задачи",
+                "Стикеры",
             ]
         )
         for ev in sorted_events:
@@ -169,6 +185,7 @@ def write_csv_reports(
                     format_number(snap.plan_hours if snap else None, decimal_separator),
                     _assigned_names(snap, users_by_id),
                     ev.task_id,
+                    format_task_stickers(snap, sticker_catalog),
                 ]
             )
 
@@ -190,6 +207,7 @@ def write_csv_reports(
                 "current_status": snap.column_title if snap else "",
                 "total_work": snap.work_hours if snap else None,
                 "total_plan": snap.plan_hours if snap else None,
+                "snap": snap,
             }
         bucket = grouped[key]
         if ev.event_type == "Факт часов" and ev.hours_delta is not None:
@@ -220,6 +238,7 @@ def write_csv_reports(
                 "Текущий статус задачи",
                 "Всего факт часов по задаче",
                 "План часов по задаче",
+                "Стикеры",
             ]
         )
         for row in summary_rows:
@@ -237,6 +256,7 @@ def write_csv_reports(
                     row["current_status"],
                     format_number(row["total_work"], decimal_separator),
                     format_number(row["total_plan"], decimal_separator),
+                    format_task_stickers(row.get("snap"), sticker_catalog),
                 ]
             )
 

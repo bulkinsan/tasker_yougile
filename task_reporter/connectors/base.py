@@ -7,7 +7,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from typing import Any
 
-from ..models import Board, Column, Project, User
+from ..models import Board, Column, Project, Sticker, User
 
 
 class ConnectorError(Exception):
@@ -61,3 +61,17 @@ class TaskConnector(ABC):
         cancel_event: threading.Event | None = None,
     ) -> list[dict[str, Any]]:
         """Возвращает историю событий по задаче (в порядке от новых к старым)."""
+
+    def list_stickers(self) -> list[Sticker]:
+        """Возвращает справочник стикеров (опционально для коннектора)."""
+        return []
+
+    def list_tasks_by_sticker(
+        self,
+        sticker_id: str,
+        *,
+        sticker_state_id: str | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> list[dict[str, Any]]:
+        """Возвращает сырые карточки задач с указанным стикером (и опционально значением)."""
+        return []

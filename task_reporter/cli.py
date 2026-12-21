@@ -16,6 +16,7 @@ from .config import (
     load_app_config,
 )
 from .connectors import ConnectorError, YouGileConnector
+from .models import Sticker, TaskFilter
 from .reports import build_user_totals, format_number, write_csv_reports
 from .storage import CacheStorage
 from .sync import sync_and_collect
@@ -117,6 +118,91 @@ def _resolve_boards(
     return selected_ids
 
 
+def _resolve_task_filter(
+    args: argparse.Namespace,
+    connector: YouGileConnector | None,
+    storage: CacheStorage,
+) -> tuple[TaskFilter, dict[str, Sticker], str]:
+    raw_sticker = (args.sticker or "").strip()
+    raw_values = (args.sticker_value or "").strip()
+    text_query = (args.task_query or "").strip()
+
+    if connector is not None and (raw_sticker or args.list_stickers):
+        stickers = connector.list_stickers()
+        if stickers:
+            storage.upsert_stickers(stickers)
+    stickers = storage.get_stickers()
+    stickers_by_id = {s.id: s for s in stickers}
+
+    if not raw_sticker:
+        suffix = text_query
+        return TaskFilter(text_query=text_query), stickers_by_id, suffix
+
+    query_low = raw_sticker.lower()
+    matched = [s for s in stickers if s.id.lower() == query_low or s.name.lower() == query_low]
+    if not matched and query_low in ("sprint", "спринт"):
+        matched = [s for s in stickers if s.kind == "sprint" and "спринт" in s.name.lower()]
+    if not matched and query_low in ("sprint", "спринт"):
+        matched = [s for s in stickers if s.kind == "sprint"]
+    if not matched:
+        matched = [s for s in stickers if query_low in s.name.lower()]
+    if not matched:
+        raise ValueError(f"Стикер '{raw_sticker}' не найден.")
+    if len(matched) > 1:
+        names = ", ".join(f"{s.name} ({s.id})" for s in matched)
+        raise ValueError(f"Найдено несколько стикеров по '{raw_sticker}': {names}. Уточните.")
+
+    sticker = matched[0]
+    mode = "any"
+    state_ids: list[str] = []
+    suffix_parts: list[str] = []
+
+    if raw_values:
+        val_low = raw_values.lower()
+        if val_low in ("any", "*"):
+            mode = "any"
+            suffix_parts.append(sticker.name)
+        elif val_low in ("none", "missing", "empty", "без"):
+            mode = "missing"
+            suffix_parts.append(f"no_{sticker.name}")
+        else:
+            mode = "states"
+            tokens = [t.strip() for t in raw_values.split(",") if t.strip()]
+            for token in tokens:
+                t_low = token.lower()
+                st_matches = [
+                    st
+                    for st in sticker.states
+                    if st.id.lower() == t_low or st.name.lower() == t_low
+                ]
+                if not st_matches:
+                    st_matches = [st for st in sticker.states if t_low in st.name.lower()]
+                if not st_matches:
+                    raise ValueError(
+                        f"Значение '{token}' не найдено в стикере '{sticker.name}'."
+                    )
+                for st in st_matches:
+                    if st.id not in state_ids:
+                        state_ids.append(st.id)
+                        suffix_parts.append(st.name)
+    else:
+        suffix_parts.append(sticker.name)
+
+    if text_query:
+        suffix_parts.append(text_query)
+
+    return (
+        TaskFilter(
+            sticker_id=sticker.id,
+            sticker_mode=mode,
+            sticker_state_ids=tuple(state_ids),
+            text_query=text_query,
+        ),
+        stickers_by_id,
+        "_".join(suffix_parts),
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m task_reporter.cli",
@@ -154,6 +240,23 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--decimal", default=None, help="Десятичный разделитель (по умолчанию ',').")
     parser.add_argument("--list-projects", action="store_true", help="Показать список проектов и выйти.")
     parser.add_argument("--list-boards", action="store_true", help="Показать доски проекта и выйти.")
+    parser.add_argument(
+        "--list-stickers",
+        action="store_true",
+        help="Показать стикеры компании/проекта и их значения и выйти.",
+    )
+    parser.add_argument(
+        "--sticker",
+        help="Фильтр по стикеру (название, UUID или 'sprint' для стикера Спринт).",
+    )
+    parser.add_argument(
+        "--sticker-value",
+        help="Значения стикера через запятую (имя/подстрока/UUID), 'any' (любое) или 'none' (без стикера).",
+    )
+    parser.add_argument(
+        "--task-query",
+        help="Фильтр по части кода или названия задачи.",
+    )
     return parser
 
 
@@ -219,8 +322,25 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  - {b.title} [{mark}] ({b.id})")
             return 0
 
+        if args.list_stickers:
+            if connector is not None:
+                stickers = connector.list_stickers()
+                if stickers:
+                    storage.upsert_stickers(stickers)
+            stickers = storage.get_stickers()
+            print(f"Доступные стикеры ({len(stickers)}):")
+            for st in stickers:
+                kind_label = "спринт" if st.kind == "sprint" else "строковый"
+                print(f"  - {st.name} [{kind_label}] ({st.id})")
+                for val in st.states[:15]:
+                    print(f"      • {val.name} ({val.id})")
+                if len(st.states) > 15:
+                    print(f"      ... и ещё {len(st.states) - 15}")
+            return 0
+
         date_from, date_to = _resolve_period(args)
         board_ids = _resolve_boards(args.boards, project_id, connector, storage)
+        task_filter, stickers_by_id, filter_suffix = _resolve_task_filter(args, connector, storage)
         out_dir = args.out_dir or Path(cfg.reports_dir)
         delimiter = args.delimiter if args.delimiter is not None else cfg.csv_delimiter
         decimal_sep = args.decimal if args.decimal is not None else cfg.decimal_separator
@@ -228,6 +348,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Проект: {project_title}")
         print(f"Период: {date_from.isoformat()} — {date_to.isoformat()}")
         print(f"Досок выбрано: {len(board_ids)}")
+        if task_filter.is_active:
+            print(f"Фильтр задач: {filter_suffix or 'активен'}")
         if args.cache_only:
             print("Режим: только локальный кэш (без сетевых запросов)")
 
@@ -246,6 +368,7 @@ def main(argv: list[str] | None = None) -> int:
             scan_active_columns=not args.no_active_scan,
             include_subtasks=not args.no_subtasks,
             terminal_lookback_days=cfg.terminal_lookback_days,
+            task_filter=task_filter,
             progress_cb=on_progress,
         )
 
@@ -258,6 +381,8 @@ def main(argv: list[str] | None = None) -> int:
             date_to,
             delimiter=delimiter,
             decimal_separator=decimal_sep,
+            stickers_by_id=result.stickers_by_id or stickers_by_id,
+            file_suffix=filter_suffix,
         )
 
         totals = build_user_totals(result.events)

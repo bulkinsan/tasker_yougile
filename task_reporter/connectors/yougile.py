@@ -13,7 +13,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .. import APP_NAME, APP_VERSION
-from ..models import Board, Column, Project, User
+from ..models import Board, Column, Project, Sticker, StickerState, User
 from .base import ConnectorError, TaskConnector
 
 DEFAULT_TIMEOUT_SECONDS = 30
@@ -217,15 +217,126 @@ class YouGileConnector(TaskConnector):
         items, _ = _extract_items(
             self._request("GET", "/boards", query={"projectId": project_id, "limit": 200})
         )
-        return [
-            Board(
-                id=str(item.get("id", "")),
-                project_id=str(item.get("projectId") or project_id),
-                title=str(item.get("title", "")).strip(),
+        boards: list[Board] = []
+        for item in items:
+            if not item.get("id") or item.get("deleted"):
+                continue
+            stickers_cfg = item.get("stickers")
+            custom_map = stickers_cfg.get("custom") if isinstance(stickers_cfg, dict) else None
+            custom_ids = (
+                tuple(str(sid).strip() for sid, enabled in custom_map.items() if sid and enabled)
+                if isinstance(custom_map, dict)
+                else ()
             )
-            for item in items
-            if item.get("id") and not item.get("deleted")
-        ]
+            boards.append(
+                Board(
+                    id=str(item.get("id", "")),
+                    project_id=str(item.get("projectId") or project_id),
+                    title=str(item.get("title", "")).strip(),
+                    custom_sticker_ids=custom_ids,
+                )
+            )
+        return boards
+
+    def list_stickers(self) -> list[Sticker]:
+        """Загружает спринт- и строковые стикеры компании с их состояниями."""
+        result: list[Sticker] = []
+        for path, kind in (("/sprint-stickers", "sprint"), ("/string-stickers", "string")):
+            offset = 0
+            limit = 100
+            while True:
+                try:
+                    payload = self._request("GET", path, query={"limit": limit, "offset": offset})
+                except ConnectorError as exc:
+                    if exc.status == 404:
+                        break
+                    raise
+                items, has_next = _extract_items(payload)
+                if not items:
+                    break
+                for item in items:
+                    sid = str(item.get("id", "")).strip()
+                    if not sid or item.get("deleted"):
+                        continue
+                    raw_states = item.get("states")
+                    states: list[StickerState] = []
+                    if isinstance(raw_states, list):
+                        for st in raw_states:
+                            if not isinstance(st, dict) or st.get("deleted"):
+                                continue
+                            st_id = str(st.get("id", "")).strip()
+                            if not st_id:
+                                continue
+                            try:
+                                begin_ts = int(st.get("begin") or 0)
+                            except (TypeError, ValueError):
+                                begin_ts = 0
+                            try:
+                                end_ts = int(st.get("end") or 0)
+                            except (TypeError, ValueError):
+                                end_ts = 0
+                            states.append(
+                                StickerState(
+                                    id=st_id,
+                                    sticker_id=sid,
+                                    name=str(st.get("name") or "").strip() or st_id[:8],
+                                    begin_ts=begin_ts,
+                                    end_ts=end_ts,
+                                )
+                            )
+                    result.append(
+                        Sticker(
+                            id=sid,
+                            name=str(item.get("name") or "").strip() or sid[:8],
+                            kind=kind,
+                            states=tuple(states),
+                        )
+                    )
+                if not has_next or len(items) < limit:
+                    break
+                offset += len(items)
+        return result
+
+    def list_tasks_by_sticker(
+        self,
+        sticker_id: str,
+        *,
+        sticker_state_id: str | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> list[dict[str, Any]]:
+        """Загружает задачи по фильтру stickerId (и опциональному stickerStateId)."""
+        result: list[dict[str, Any]] = []
+        offset = 0
+        limit = 1000
+        endpoint = "/task-list"
+
+        while True:
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("Операция отменена пользователем.")
+            query: dict[str, Any] = {
+                "stickerId": sticker_id,
+                "limit": limit,
+                "offset": offset,
+            }
+            if sticker_state_id:
+                query["stickerStateId"] = sticker_state_id
+            try:
+                payload = self._request("GET", endpoint, query=query, cancel_event=cancel_event)
+            except ConnectorError as exc:
+                if endpoint == "/task-list" and exc.status == 404:
+                    endpoint = "/tasks"
+                    continue
+                raise
+
+            items, has_next = _extract_items(payload)
+            if not items:
+                break
+            result.extend(items)
+            if not has_next or len(items) < limit:
+                break
+            offset += len(items)
+
+        return result
 
     def list_columns(self, board_id: str) -> list[Column]:
         items, _ = _extract_items(

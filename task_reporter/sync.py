@@ -6,11 +6,22 @@ import datetime as dt
 import hashlib
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from typing import Any
 
 from .connectors.base import ConnectorError, TaskConnector
-from .models import ActivityEvent, Board, Column, SyncProgress, SyncResult, TaskSnapshot, User
+from .models import (
+    ActivityEvent,
+    Board,
+    Column,
+    Sticker,
+    SyncProgress,
+    SyncResult,
+    TaskFilter,
+    TaskSnapshot,
+    User,
+)
 from .storage import CacheStorage
 
 TERMINAL_COLUMN_MARKERS = ("выполнен", "отмен", "архив", "done", "cancel")
@@ -108,6 +119,16 @@ def build_snapshot(
 
     assigned = raw_task.get("assigned")
     subtasks = raw_task.get("subtasks")
+    raw_stickers = raw_task.get("stickers")
+    stickers = (
+        {
+            str(k).strip(): str(v).strip()
+            for k, v in raw_stickers.items()
+            if k and v is not None and str(v).strip()
+        }
+        if isinstance(raw_stickers, dict)
+        else {}
+    )
     code = str(raw_task.get("idTaskProject") or raw_task.get("idTaskCommon") or task_id[:8]).strip()
     title = str(raw_task.get("title") or "").strip()
 
@@ -128,9 +149,117 @@ def build_snapshot(
         completed_ts=int(raw_task.get("completedTimestamp") or 0),
         assigned_ids=[str(x) for x in assigned] if isinstance(assigned, list) else [],
         subtask_ids=[str(x) for x in subtasks] if isinstance(subtasks, list) else [],
+        stickers=stickers,
         last_seen_ts=now_ms,
         last_log_sync_ts=prev_snapshot.last_log_sync_ts if prev_snapshot else 0,
     )
+
+
+def format_task_stickers(
+    snap: TaskSnapshot | None,
+    stickers_by_id: dict[str, Sticker] | None = None,
+) -> str:
+    """Форматирует стикеры задачи в читаемую строку вида 'Спринт: Sprint2650; Приоритет: Высокий'."""
+    if snap is None or not snap.stickers:
+        return ""
+    catalog = stickers_by_id or {}
+    parts: list[str] = []
+    for sticker_id, raw_val in snap.stickers.items():
+        val = str(raw_val).strip()
+        if not val:
+            continue
+        sticker = catalog.get(sticker_id)
+        if sticker is None:
+            parts.append(f"{sticker_id[:8]}: {val}")
+            continue
+        state_name = val
+        for st in sticker.states:
+            if st.id == val:
+                state_name = st.name
+                break
+        parts.append(f"{sticker.name}: {state_name}")
+    return "; ".join(parts)
+
+
+def snapshot_matches_filter(
+    snap: TaskSnapshot,
+    task_filter: TaskFilter,
+    stickers_by_id: dict[str, Sticker] | None = None,
+) -> bool:
+    """Проверяет, подходит ли задача под заданный фильтр (стикер + поиск по коду/названию)."""
+    sticker_id = task_filter.sticker_id.strip()
+    if sticker_id:
+        val = str(snap.stickers.get(sticker_id, "")).strip()
+        mode = task_filter.sticker_mode or "any"
+        if mode == "missing":
+            if val:
+                return False
+        elif mode == "states" or task_filter.sticker_state_ids:
+            targets = {s.strip() for s in task_filter.sticker_state_ids if s.strip()}
+            if not targets:
+                if not val:
+                    return False
+            else:
+                matched = val in targets
+                if not matched and val and stickers_by_id:
+                    sticker = stickers_by_id.get(sticker_id)
+                    if sticker is not None:
+                        target_names = {
+                            st.name.strip().lower()
+                            for st in sticker.states
+                            if st.id in targets and st.name.strip()
+                        }
+                        if val.lower() in target_names:
+                            matched = True
+                if not matched:
+                    return False
+        else:
+            # Режим "any": стикер должен присутствовать с любым непустым значением
+            if not val:
+                return False
+
+    query = task_filter.text_query.strip().lower()
+    if query:
+        haystack = f"{snap.code} {snap.title}".lower()
+        if query not in haystack:
+            return False
+
+    return True
+
+
+def resolve_filtered_task_ids(
+    snapshots_by_task: dict[str, TaskSnapshot],
+    task_filter: TaskFilter,
+    *,
+    board_ids: set[str] | None = None,
+    include_subtasks: bool = True,
+    stickers_by_id: dict[str, Sticker] | None = None,
+) -> set[str]:
+    """
+    Возвращает множество ID задач, прошедших фильтр (с опциональным наследованием подзадач
+    родительских задач, даже если на самой подзадаче стикер не продублирован).
+    """
+    matched: set[str] = set()
+    for tid, snap in snapshots_by_task.items():
+        if board_ids is not None and snap.board_id and snap.board_id not in board_ids:
+            continue
+        if snapshot_matches_filter(snap, task_filter, stickers_by_id):
+            matched.add(tid)
+
+    if include_subtasks and matched:
+        queue: deque[str] = deque(matched)
+        while queue:
+            parent_id = queue.popleft()
+            parent = snapshots_by_task.get(parent_id)
+            if parent is None:
+                continue
+            for sub_id in parent.subtask_ids:
+                sid = str(sub_id).strip()
+                if sid and sid not in matched:
+                    matched.add(sid)
+                    queue.append(sid)
+
+    return matched
 
 
 def parse_task_log_entries(
@@ -312,12 +441,14 @@ def sync_and_collect(
     scan_active_columns: bool = True,
     include_subtasks: bool = True,
     terminal_lookback_days: int = 14,
+    task_filter: TaskFilter | None = None,
     progress_cb: Callable[[SyncProgress], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> SyncResult:
     """Синхронизирует данные из YouGile (или читает только из кэша) и возвращает события за период."""
     start_ts_ms, end_ts_ms = date_bounds_ms(date_from, date_to)
     target_board_set = set(board_ids) if board_ids else None
+    active_filter = task_filter if (task_filter and task_filter.is_active) else None
 
     def emit(stage: str, current: int, total: int, message: str) -> None:
         if progress_cb:
@@ -328,12 +459,25 @@ def sync_and_collect(
         boards = {b.id: b for b in storage.get_boards(project_id)}
         columns = storage.get_columns_map()
         users = storage.get_users_map()
+        stickers_by_id = storage.get_stickers_map()
         snapshots = storage.get_snapshots(project_id)
+        allowed_task_ids = (
+            resolve_filtered_task_ids(
+                snapshots,
+                active_filter,
+                board_ids=target_board_set,
+                include_subtasks=include_subtasks,
+                stickers_by_id=stickers_by_id,
+            )
+            if active_filter
+            else None
+        )
         events = storage.query_events(
             project_id,
             start_ts_ms,
             end_ts_ms,
             board_ids=target_board_set,
+            task_ids=allowed_task_ids,
         )
         return SyncResult(
             events=events,
@@ -341,6 +485,7 @@ def sync_and_collect(
             users_by_id=users,
             boards_by_id=boards,
             columns_by_id=columns,
+            stickers_by_id=stickers_by_id,
             tasks_scanned=0,
             logs_fetched=0,
             api_calls=0,
@@ -353,8 +498,8 @@ def sync_and_collect(
     logs_fetched = 0
     tasks_scanned = 0
 
-    # Шаг 1. Метаданные проекта: доски, колонки, сотрудники
-    emit("meta", 0, 3, "Загрузка списка досок проекта...")
+    # Шаг 1. Метаданные проекта: доски, колонки, сотрудники, стикеры
+    emit("meta", 0, 4, "Загрузка списка досок проекта...")
     all_boards = connector.list_boards(project_id)
     storage.upsert_boards(all_boards)
     boards_by_id = {b.id: b for b in all_boards}
@@ -363,7 +508,7 @@ def sync_and_collect(
         [b for b in all_boards if b.id in target_board_set] if target_board_set else all_boards
     )
 
-    emit("meta", 1, 3, f"Загрузка колонок для {len(selected_boards)} досок...")
+    emit("meta", 1, 4, f"Загрузка колонок для {len(selected_boards)} досок...")
     all_columns: list[Column] = []
     columns_by_id = storage.get_columns_map()
     for board in selected_boards:
@@ -377,20 +522,99 @@ def sync_and_collect(
     if all_columns:
         storage.upsert_columns(all_columns)
 
-    emit("meta", 2, 3, "Загрузка справочника сотрудников...")
+    emit("meta", 2, 4, "Загрузка справочника сотрудников...")
     users_list = connector.list_users(project_id)
     storage.upsert_users(users_list)
     users_by_id = storage.get_users_map()
 
-    # Шаг 2. Снимки задач по колонкам выбранных досок
+    emit("meta", 3, 4, "Загрузка справочника стикеров...")
+    try:
+        stickers_list = connector.list_stickers()
+        if stickers_list:
+            storage.upsert_stickers(stickers_list)
+    except ConnectorError as exc:
+        emit("meta", 3, 4, f"Предупреждение (стикеры): {str(exc).splitlines()[0]}")
+    stickers_by_id = storage.get_stickers_map()
+
+    # Шаг 2. Снимки задач (быстрый запрос по стикеру либо обход колонок)
     prev_snapshots = storage.get_snapshots(project_id)
     current_by_id: dict[str, TaskSnapshot] = {}
     stop_terminal_ts = min(start_ts_ms, now_ms) - max(7, terminal_lookback_days) * DAY_MS
 
     selected_columns = [c for c in all_columns if not target_board_set or c.board_id in target_board_set]
+    selected_column_ids = {c.id for c in selected_columns}
     total_cols = max(1, len(selected_columns))
 
-    if not cancelled:
+    use_sticker_fast_path = bool(
+        active_filter and active_filter.sticker_id and active_filter.sticker_mode != "missing"
+    )
+
+    if not cancelled and use_sticker_fast_path and active_filter is not None:
+        state_targets: list[str | None]
+        if active_filter.sticker_state_ids:
+            state_targets = [s for s in active_filter.sticker_state_ids if s]
+        else:
+            state_targets = [None]
+
+        raw_by_id: dict[str, dict[str, Any]] = {}
+        total_queries = max(1, len(state_targets))
+        for q_idx, state_id in enumerate(state_targets, start=1):
+            if cancel_event and cancel_event.is_set():
+                cancelled = True
+                break
+            emit(
+                "columns",
+                q_idx,
+                total_queries,
+                f"Поиск задач по стикеру ({q_idx}/{total_queries})...",
+            )
+            try:
+                raw_tasks = connector.list_tasks_by_sticker(
+                    active_filter.sticker_id,
+                    sticker_state_id=state_id,
+                    cancel_event=cancel_event,
+                )
+            except InterruptedError:
+                cancelled = True
+                break
+            for rt in raw_tasks:
+                tid = str(rt.get("id", "")).strip()
+                if tid:
+                    raw_by_id[tid] = rt
+
+        tasks_scanned += len(raw_by_id)
+        # Подтягиваем также подзадачи без columnId, если они связаны с отобранными задачами или уже есть в кэше
+        linked_subtask_ids: set[str] = set()
+        for rt in raw_by_id.values():
+            col_id = str(rt.get("columnId") or "").strip()
+            if col_id in selected_column_ids or not selected_column_ids:
+                subs = rt.get("subtasks")
+                if isinstance(subs, list):
+                    for sid in subs:
+                        if sid:
+                            linked_subtask_ids.add(str(sid).strip())
+
+        for tid, raw_task in raw_by_id.items():
+            col_id = str(raw_task.get("columnId") or "").strip()
+            prev = prev_snapshots.get(tid)
+            in_selected_col = (not selected_column_ids) or (col_id in selected_column_ids)
+            is_known_subtask = (not col_id) and (tid in linked_subtask_ids or prev is not None)
+            if not in_selected_col and not is_known_subtask:
+                continue
+            fallback_board = prev.board_id if prev else ""
+            snap = build_snapshot(
+                raw_task,
+                project_id=project_id,
+                columns_by_id=columns_by_id,
+                boards_by_id=boards_by_id,
+                now_ms=now_ms,
+                fallback_board_id=fallback_board,
+                prev_snapshot=prev,
+            )
+            current_by_id[tid] = snap
+            storage.upsert_snapshot(snap)
+
+    elif not cancelled:
         for idx, col in enumerate(selected_columns, start=1):
             if cancel_event and cancel_event.is_set():
                 cancelled = True
@@ -435,19 +659,50 @@ def sync_and_collect(
     # Шаг 3. Умный отбор задач для опроса /tasks/{id}/log
     candidates: list[TaskSnapshot] = []
     if not cancelled:
-        candidates = select_tasks_for_log_sync(
-            list(current_by_id.values()),
-            prev_snapshots,
-            start_ts_ms=start_ts_ms,
-            end_ts_ms=end_ts_ms,
-            scan_active_columns=scan_active_columns,
-        )
+        if active_filter is not None:
+            filtered_snaps = [
+                s
+                for s in current_by_id.values()
+                if snapshot_matches_filter(s, active_filter, stickers_by_id)
+            ]
+            if active_filter.sticker_id:
+                # При явном фильтре по стикеру опрашиваем все отобранные задачи (включая завершённые),
+                # если они новые, изменились или ещё не синкались после конца периода.
+                for snap in filtered_snaps:
+                    prev = prev_snapshots.get(snap.task_id)
+                    if prev is None or snapshot_changed(prev, snap) or prev.last_log_sync_ts < end_ts_ms:
+                        candidates.append(snap)
+            else:
+                candidates = select_tasks_for_log_sync(
+                    filtered_snaps,
+                    prev_snapshots,
+                    start_ts_ms=start_ts_ms,
+                    end_ts_ms=end_ts_ms,
+                    scan_active_columns=scan_active_columns,
+                )
+        else:
+            candidates = select_tasks_for_log_sync(
+                list(current_by_id.values()),
+                prev_snapshots,
+                start_ts_ms=start_ts_ms,
+                end_ts_ms=end_ts_ms,
+                scan_active_columns=scan_active_columns,
+            )
 
     # Добавляем подзадачи отобранных задач (если они не попали в колонки выбранных досок)
     candidate_ids = {s.task_id for s in candidates}
     if not cancelled and include_subtasks:
         subtask_parents: dict[str, str] = {}
-        for snap in list(candidates):
+        parent_pool = (
+            [
+                s
+                for s in current_by_id.values()
+                if snapshot_matches_filter(s, active_filter, stickers_by_id)
+            ]
+            if active_filter is not None
+            else list(candidates)
+        )
+        for snap in parent_pool:
             for sub_id in snap.subtask_ids:
                 if sub_id and sub_id not in candidate_ids and sub_id not in subtask_parents:
                     subtask_parents[sub_id] = snap.board_id
@@ -481,8 +736,15 @@ def sync_and_collect(
                 current_by_id[sub_id] = sub_snap
                 storage.upsert_snapshot(sub_snap)
                 if sub_snap.task_id not in candidate_ids:
-                    candidate_ids.add(sub_snap.task_id)
-                    candidates.append(sub_snap)
+                    if (
+                        active_filter is None
+                        or not active_filter.sticker_id
+                        or prev is None
+                        or snapshot_changed(prev, sub_snap)
+                        or prev.last_log_sync_ts < end_ts_ms
+                    ):
+                        candidate_ids.add(sub_snap.task_id)
+                        candidates.append(sub_snap)
 
     # Шаг 4. Опрос истории /tasks/{id}/log и запись событий в SQLite
     total_logs = max(1, len(candidates))
@@ -526,11 +788,23 @@ def sync_and_collect(
 
     # Финальная выборка из SQLite (уже с учётом дедупликации и всех ранее кэшированных событий)
     all_snapshots = storage.get_snapshots(project_id)
+    allowed_task_ids = (
+        resolve_filtered_task_ids(
+            all_snapshots,
+            active_filter,
+            board_ids=target_board_set,
+            include_subtasks=include_subtasks,
+            stickers_by_id=stickers_by_id,
+        )
+        if active_filter is not None
+        else None
+    )
     events = storage.query_events(
         project_id,
         start_ts_ms,
         end_ts_ms,
         board_ids=target_board_set,
+        task_ids=allowed_task_ids,
     )
     api_calls = getattr(connector, "api_calls", 0)
     err_suffix = f", ошибок логов: {log_errors}" if log_errors else ""
@@ -550,6 +824,7 @@ def sync_and_collect(
         users_by_id=users_by_id,
         boards_by_id=boards_by_id,
         columns_by_id=columns_by_id,
+        stickers_by_id=stickers_by_id,
         tasks_scanned=tasks_scanned,
         logs_fetched=logs_fetched,
         api_calls=api_calls,

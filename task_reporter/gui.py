@@ -28,7 +28,16 @@ from .config import (
     save_app_config,
 )
 from .connectors import ConnectorError, YouGileConnector
-from .models import ActivityEvent, Board, Project, SyncProgress, SyncResult
+from .models import (
+    ActivityEvent,
+    Board,
+    Project,
+    Sticker,
+    StickerState,
+    SyncProgress,
+    SyncResult,
+    TaskFilter,
+)
 from .reports import ReportFiles, build_user_totals, format_number, write_csv_reports
 from .storage import CacheStorage
 from .sync import sync_and_collect
@@ -91,6 +100,52 @@ def compute_period_preset(preset: str, today: dt.date | None = None) -> tuple[dt
         first_of_prev = last_of_prev.replace(day=1)
         return first_of_prev, last_of_prev
     raise ValueError(f"Неизвестный пресет периода: {preset}")
+
+
+def format_sticker_state_label(state: StickerState) -> str:
+    """Форматирует подпись значения стикера (для спринтов добавляет даты)."""
+    if state.begin_ts > 0 and state.end_ts > 0:
+        b = dt.datetime.fromtimestamp(state.begin_ts / 1000.0).astimezone().date()
+        e = dt.datetime.fromtimestamp(state.end_ts / 1000.0).astimezone().date()
+        return f"{state.name} ({b.strftime('%d.%m')}–{e.strftime('%d.%m.%Y')})"
+    return state.name
+
+
+def sort_sticker_states(sticker: Sticker) -> list[StickerState]:
+    """Сортирует значения стикера: для спринтов — свежие даты сверху, без дат — ниже."""
+    if sticker.kind == "sprint":
+        with_dates = [st for st in sticker.states if st.begin_ts > 0]
+        without_dates = [st for st in sticker.states if st.begin_ts <= 0]
+        with_dates.sort(key=lambda st: (-st.begin_ts, st.name.lower()))
+        return with_dates + without_dates
+    return list(sticker.states)
+
+
+def select_stickers_for_project(
+    all_stickers: list[Sticker],
+    boards: list[Board],
+    *,
+    show_all: bool = False,
+    keep_sticker_id: str = "",
+) -> list[Sticker]:
+    """Отбирает стикеры для выпадающего списка (приоритет — стикеры досок проекта, спринты первыми)."""
+    project_custom_ids: set[str] = set()
+    for board in boards:
+        project_custom_ids.update(board.custom_sticker_ids)
+
+    if show_all or not project_custom_ids:
+        selected = list(all_stickers)
+    else:
+        selected = [
+            st
+            for st in all_stickers
+            if st.id in project_custom_ids or (keep_sticker_id and st.id == keep_sticker_id)
+        ]
+        if not selected:
+            selected = list(all_stickers)
+
+    selected.sort(key=lambda st: (0 if st.kind == "sprint" else 1, st.name.lower()))
+    return selected
 
 
 class DatePickerDialog(tk.Toplevel):
@@ -428,8 +483,8 @@ class TaskReporterApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title(f"{APP_NAME} {APP_VERSION} — Отчёт по часам и статусам YouGile")
-        self.root.geometry("1120x740")
-        self.root.minsize(920, 620)
+        self.root.geometry("1120x800")
+        self.root.minsize(920, 680)
 
         self.cfg: AppConfig = load_app_config()
         self.storage = CacheStorage(CACHE_DB_PATH)
@@ -439,6 +494,9 @@ class TaskReporterApp:
 
         self.projects: list[Project] = []
         self.boards: list[Board] = []
+        self.all_stickers: list[Sticker] = []
+        self.visible_stickers: list[Sticker] = []
+        self._state_options: list[tuple[str, str, str, StickerState | None]] = []
         self.board_vars: dict[str, tk.BooleanVar] = {}
         self.last_report_files: ReportFiles | None = None
 
@@ -593,6 +651,60 @@ class TaskReporterApp:
         self.boards_canvas.pack(side="left", fill="both", expand=True)
         b_scroll.pack(side="right", fill="y")
 
+        # 2.5. Фильтр задач (стикер, например Спринт, и поиск по коду/названию)
+        filter_frame = ttk.LabelFrame(
+            outer, text="Фильтр задач", padding=8, style="Header.TLabelframe"
+        )
+        filter_frame.pack(fill="x", pady=(0, 8))
+
+        f_row1 = ttk.Frame(filter_frame)
+        f_row1.pack(fill="x", pady=(0, 4))
+
+        ttk.Label(f_row1, text="Стикер:").pack(side="left")
+        self.sticker_var = tk.StringVar()
+        self.sticker_combo = ttk.Combobox(
+            f_row1, textvariable=self.sticker_var, state="readonly", width=28
+        )
+        self.sticker_combo.pack(side="left", padx=(6, 10))
+        self.sticker_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_sticker_selected())
+
+        ttk.Label(f_row1, text="Значение:").pack(side="left")
+        self.sticker_state_var = tk.StringVar()
+        self.sticker_state_combo = ttk.Combobox(
+            f_row1, textvariable=self.sticker_state_var, state="readonly", width=34
+        )
+        self.sticker_state_combo.pack(side="left", padx=(6, 8))
+        self.sticker_state_combo.bind(
+            "<<ComboboxSelected>>", lambda _e: self._on_sticker_state_selected()
+        )
+
+        self.apply_sprint_dates_btn = ttk.Button(
+            f_row1,
+            text="Даты спринта",
+            command=self._apply_selected_sprint_dates,
+            state="disabled",
+        )
+        self.apply_sprint_dates_btn.pack(side="left", padx=(0, 6))
+
+        ttk.Button(f_row1, text="Сбросить", command=self._reset_task_filter).pack(side="right")
+
+        f_row2 = ttk.Frame(filter_frame)
+        f_row2.pack(fill="x")
+
+        ttk.Label(f_row2, text="Код / название:").pack(side="left")
+        self.filter_text_var = tk.StringVar(value=self.cfg.filter_text_query)
+        ttk.Entry(f_row2, textvariable=self.filter_text_var, width=32).pack(
+            side="left", padx=(6, 16)
+        )
+
+        self.show_all_stickers_var = tk.BooleanVar(value=self.cfg.show_all_company_stickers)
+        ttk.Checkbutton(
+            f_row2,
+            text="Все стикеры компании",
+            variable=self.show_all_stickers_var,
+            command=self._on_show_all_stickers_toggled,
+        ).pack(side="left")
+
         # 3. Параметры и запуск отчёта
         ctrl = ttk.LabelFrame(
             outer, text="Выгрузка в CSV для Excel (UTF-8 BOM, разделитель ';')", padding=8, style="Header.TLabelframe"
@@ -737,6 +849,12 @@ class TaskReporterApp:
         self._render_projects()
         self.boards = self.storage.get_boards(self._current_project_id())
         self._render_boards()
+        self.all_stickers = self.storage.get_stickers()
+        self._render_stickers(
+            preferred_sticker_id=self.cfg.filter_sticker_id,
+            preferred_mode=self.cfg.filter_sticker_mode,
+            preferred_state_ids=self.cfg.filter_sticker_state_ids,
+        )
 
     def _render_projects(self) -> None:
         titles = [f"{p.title}" for p in self.projects]
@@ -789,6 +907,176 @@ class TaskReporterApp:
     def _set_all_boards(self, value: bool) -> None:
         for var in self.board_vars.values():
             var.set(value)
+
+    def _selected_sticker(self) -> Sticker | None:
+        idx = self.sticker_combo.current()
+        if idx <= 0:
+            return None
+        real_idx = idx - 1
+        if 0 <= real_idx < len(self.visible_stickers):
+            return self.visible_stickers[real_idx]
+        return None
+
+    def _render_stickers(
+        self,
+        *,
+        preferred_sticker_id: str = "",
+        preferred_mode: str = "any",
+        preferred_state_ids: list[str] | tuple[str, ...] = (),
+    ) -> None:
+        self.visible_stickers = select_stickers_for_project(
+            self.all_stickers,
+            self.boards,
+            show_all=bool(self.show_all_stickers_var.get()),
+            keep_sticker_id=preferred_sticker_id,
+        )
+        labels = ["Все задачи (без фильтра)"]
+        for st in self.visible_stickers:
+            tag = " [спринт]" if st.kind == "sprint" else ""
+            labels.append(f"{st.name}{tag}")
+        self.sticker_combo.configure(values=labels)
+
+        selected_idx = 0
+        if preferred_sticker_id:
+            for idx, st in enumerate(self.visible_stickers, start=1):
+                if st.id == preferred_sticker_id:
+                    selected_idx = idx
+                    break
+        self.sticker_combo.current(selected_idx)
+        self._render_sticker_states(
+            preferred_mode=preferred_mode,
+            preferred_state_ids=preferred_state_ids,
+        )
+
+    def _render_sticker_states(
+        self,
+        *,
+        preferred_mode: str = "any",
+        preferred_state_ids: list[str] | tuple[str, ...] = (),
+    ) -> None:
+        sticker = self._selected_sticker()
+        self._state_options = []
+        if sticker is None:
+            self.sticker_state_combo.configure(values=["—"], state="disabled")
+            self.sticker_state_combo.current(0)
+            self.apply_sprint_dates_btn.configure(state="disabled")
+            return
+
+        self._state_options.append(("Любое значение (есть стикер)", "any", "", None))
+        self._state_options.append(("Без этого стикера", "missing", "", None))
+
+        sorted_states = sort_sticker_states(sticker)
+        base_labels = [format_sticker_state_label(s) for s in sorted_states]
+        label_counts: dict[str, int] = {}
+        for lbl in base_labels:
+            label_counts[lbl] = label_counts.get(lbl, 0) + 1
+
+        for st, base in zip(sorted_states, base_labels):
+            lbl = f"{base} [#{st.id[:4]}]" if label_counts.get(base, 0) > 1 else base
+            self._state_options.append((lbl, "states", st.id, st))
+
+        self.sticker_state_combo.configure(
+            values=[opt[0] for opt in self._state_options],
+            state="readonly",
+        )
+
+        selected_idx = 0
+        if preferred_mode == "missing":
+            selected_idx = 1
+        elif preferred_state_ids:
+            target = preferred_state_ids[0]
+            for idx, opt in enumerate(self._state_options):
+                if opt[1] == "states" and opt[2] == target:
+                    selected_idx = idx
+                    break
+        self.sticker_state_combo.current(selected_idx)
+        self._on_sticker_state_selected()
+
+    def _on_sticker_selected(self) -> None:
+        self._render_sticker_states(preferred_mode="any", preferred_state_ids=())
+
+    def _on_sticker_state_selected(self) -> None:
+        idx = self.sticker_state_combo.current()
+        if 0 <= idx < len(self._state_options):
+            st_obj = self._state_options[idx][3]
+            if st_obj is not None and st_obj.begin_ts > 0 and st_obj.end_ts > 0:
+                self.apply_sprint_dates_btn.configure(state="normal")
+                return
+        self.apply_sprint_dates_btn.configure(state="disabled")
+
+    def _on_show_all_stickers_toggled(self) -> None:
+        curr_filter = self._build_task_filter()
+        self._render_stickers(
+            preferred_sticker_id=curr_filter.sticker_id,
+            preferred_mode=curr_filter.sticker_mode,
+            preferred_state_ids=curr_filter.sticker_state_ids,
+        )
+
+    def _apply_selected_sprint_dates(self) -> None:
+        idx = self.sticker_state_combo.current()
+        if not (0 <= idx < len(self._state_options)):
+            return
+        st_obj = self._state_options[idx][3]
+        if st_obj is None or st_obj.begin_ts <= 0 or st_obj.end_ts <= 0:
+            return
+        d1 = dt.datetime.fromtimestamp(st_obj.begin_ts / 1000.0).astimezone().date()
+        d2 = dt.datetime.fromtimestamp(st_obj.end_ts / 1000.0).astimezone().date()
+        if d1 > d2:
+            d1, d2 = d2, d1
+        self.date_from_var.set(format_user_date(d1))
+        self.date_to_var.set(format_user_date(d2))
+
+    def _reset_task_filter(self) -> None:
+        self.filter_text_var.set("")
+        self.sticker_combo.current(0)
+        self._render_sticker_states()
+
+    def _build_task_filter(self) -> TaskFilter:
+        sticker = self._selected_sticker()
+        text_query = self.filter_text_var.get().strip()
+        if sticker is None:
+            return TaskFilter(text_query=text_query)
+        idx = self.sticker_state_combo.current()
+        mode = "any"
+        state_ids: tuple[str, ...] = ()
+        if 0 <= idx < len(self._state_options):
+            _, opt_mode, opt_id, _ = self._state_options[idx]
+            mode = opt_mode
+            if opt_mode == "states" and opt_id:
+                state_ids = (opt_id,)
+        return TaskFilter(
+            sticker_id=sticker.id,
+            sticker_mode=mode,
+            sticker_state_ids=state_ids,
+            text_query=text_query,
+        )
+
+    def _describe_filter_and_suffix(self, task_filter: TaskFilter) -> tuple[str, str]:
+        if not task_filter.is_active:
+            return "", ""
+        parts: list[str] = []
+        suffix_parts: list[str] = []
+        sticker = self._selected_sticker()
+        if task_filter.sticker_id and sticker is not None:
+            if task_filter.sticker_mode == "missing":
+                parts.append(f"без стикера «{sticker.name}»")
+                suffix_parts.append(f"no_{sticker.name}")
+            elif task_filter.sticker_state_ids:
+                sid = task_filter.sticker_state_ids[0]
+                st_name = sid[:8]
+                for st in sticker.states:
+                    if st.id == sid:
+                        st_name = st.name
+                        break
+                parts.append(f"{sticker.name} = {st_name}")
+                suffix_parts.append(st_name)
+            else:
+                parts.append(f"есть стикер «{sticker.name}»")
+                suffix_parts.append(sticker.name)
+        if task_filter.text_query:
+            parts.append(f"поиск «{task_filter.text_query}»")
+            suffix_parts.append(task_filter.text_query)
+        return ", ".join(parts), "_".join(suffix_parts)
 
     def _apply_preset(self, preset: str) -> None:
         d1, d2 = compute_period_preset(preset)
@@ -882,9 +1170,12 @@ class TaskReporterApp:
                 if not any(p.id == pid for p in projects) and projects:
                     pid = projects[0].id
                 boards = conn.list_boards(pid) if pid else []
+                stickers = conn.list_stickers()
                 self.storage.upsert_projects(projects)
                 self.storage.upsert_boards(boards)
-                self.msg_queue.put(("meta_loaded", (projects, boards, pid)))
+                if stickers:
+                    self.storage.upsert_stickers(stickers)
+                self.msg_queue.put(("meta_loaded", (projects, boards, pid, stickers)))
             except Exception as exc:  # noqa: BLE001
                 self.msg_queue.put(("meta_error", str(exc)))
 
@@ -914,6 +1205,12 @@ class TaskReporterApp:
         self.cfg.reports_dir = self.reports_dir_var.get().strip() or self.cfg.reports_dir
         self.cfg.include_subtasks = bool(self.include_subtasks_var.get())
         self.cfg.scan_active_columns = bool(self.scan_active_var.get())
+        task_filter = self._build_task_filter()
+        self.cfg.filter_sticker_id = task_filter.sticker_id
+        self.cfg.filter_sticker_mode = task_filter.sticker_mode
+        self.cfg.filter_sticker_state_ids = list(task_filter.sticker_state_ids)
+        self.cfg.filter_text_query = task_filter.text_query
+        self.cfg.show_all_company_stickers = bool(self.show_all_stickers_var.get())
         save_app_config(self.cfg)
 
     def _start_report_async(self) -> None:
@@ -954,15 +1251,18 @@ class TaskReporterApp:
         delimiter = self.cfg.csv_delimiter
         decimal_sep = self.cfg.decimal_separator
         lookback = self.cfg.terminal_lookback_days
+        task_filter = self._build_task_filter()
+        filter_desc, filter_suffix = self._describe_filter_and_suffix(task_filter)
 
         self.cancel_event.clear()
         self.run_btn.configure(state="disabled")
         self.cancel_btn.configure(state="normal")
         self.refresh_btn.configure(state="disabled")
         self.progress.configure(value=0)
+        filter_log = f", фильтр: {filter_desc}" if filter_desc else ""
         self._append_log(
             f"Старт отчёта: {self.cfg.project_title}, {date_from} — {date_to}, "
-            f"досок: {len(selected_boards)}, режим: {'кэш' if cache_only else 'YouGile API'}."
+            f"досок: {len(selected_boards)}{filter_log}, режим: {'кэш' if cache_only else 'YouGile API'}."
         )
 
         def worker() -> None:
@@ -987,6 +1287,7 @@ class TaskReporterApp:
                     scan_active_columns=scan_active,
                     include_subtasks=include_subtasks,
                     terminal_lookback_days=lookback,
+                    task_filter=task_filter,
                     progress_cb=lambda p: self.msg_queue.put(("progress", p)),
                     cancel_event=self.cancel_event,
                 )
@@ -999,8 +1300,10 @@ class TaskReporterApp:
                     date_to,
                     delimiter=delimiter,
                     decimal_separator=decimal_sep,
+                    stickers_by_id=result.stickers_by_id,
+                    file_suffix=filter_suffix,
                 )
-                self.msg_queue.put(("report_done", (result, files)))
+                self.msg_queue.put(("report_done", (result, files, task_filter)))
             except Exception as exc:  # noqa: BLE001
                 self.msg_queue.put(("report_error", str(exc)))
 
@@ -1088,21 +1391,45 @@ class TaskReporterApp:
                 break
 
             if kind == "meta_loaded":
-                projects, boards, pid = payload
+                projects, boards, pid, stickers = payload
+                curr_filter = self._build_task_filter()
                 self.projects = projects
                 self.cfg.project_id = pid
                 self._render_projects()
                 self.boards = boards
                 self._render_boards()
+                if stickers:
+                    self.all_stickers = stickers
+                else:
+                    self.all_stickers = self.storage.get_stickers()
+                self._render_stickers(
+                    preferred_sticker_id=curr_filter.sticker_id or self.cfg.filter_sticker_id,
+                    preferred_mode=curr_filter.sticker_mode
+                    if curr_filter.sticker_id
+                    else self.cfg.filter_sticker_mode,
+                    preferred_state_ids=list(curr_filter.sticker_state_ids)
+                    if curr_filter.sticker_id
+                    else self.cfg.filter_sticker_state_ids,
+                )
                 self.refresh_btn.configure(state="normal")
-                self.status_var.set(f"Загружено проектов: {len(projects)}, досок: {len(boards)}.")
-                self._append_log(f"Метаданные обновлены (проектов: {len(projects)}, досок: {len(boards)}).")
+                self.status_var.set(
+                    f"Загружено проектов: {len(projects)}, досок: {len(boards)}, стикеров: {len(self.all_stickers)}."
+                )
+                self._append_log(
+                    f"Метаданные обновлены (проектов: {len(projects)}, досок: {len(boards)}, стикеров: {len(self.all_stickers)})."
+                )
 
             elif kind == "boards_loaded":
                 pid, boards = payload
                 if pid == self._current_project_id():
+                    curr_filter = self._build_task_filter()
                     self.boards = boards
                     self._render_boards()
+                    self._render_stickers(
+                        preferred_sticker_id=curr_filter.sticker_id,
+                        preferred_mode=curr_filter.sticker_mode,
+                        preferred_state_ids=curr_filter.sticker_state_ids,
+                    )
                 self.refresh_btn.configure(state="normal")
                 self.status_var.set(f"Загружено досок: {len(boards)}.")
 
@@ -1132,14 +1459,35 @@ class TaskReporterApp:
                 self.status_var.set(p.message)
 
             elif kind == "report_done":
-                result, files = payload
+                result, files, used_filter = payload
                 self.last_report_files = files
+                if result.stickers_by_id:
+                    curr_filter = self._build_task_filter()
+                    self.all_stickers = sorted(
+                        result.stickers_by_id.values(), key=lambda s: s.name.lower()
+                    )
+                    self._render_stickers(
+                        preferred_sticker_id=curr_filter.sticker_id,
+                        preferred_mode=curr_filter.sticker_mode,
+                        preferred_state_ids=curr_filter.sticker_state_ids,
+                    )
                 self._populate_results(result)
                 self.run_btn.configure(state="normal")
                 self.cancel_btn.configure(state="disabled")
                 self.refresh_btn.configure(state="normal")
                 self.open_summary_btn.configure(state="normal")
                 self.open_events_btn.configure(state="normal")
+                if (
+                    result.from_cache_only
+                    and used_filter.sticker_id
+                    and not result.events
+                    and not any(s.stickers for s in result.snapshots_by_task.values())
+                ):
+                    hint = (
+                        "В кэше ещё нет данных о стикерах задач — выполните один раз «Обновить с YouGile»."
+                    )
+                    self.status_var.set(hint)
+                    self._append_log(hint)
                 self._append_log(f"Сводка CSV: {files.summary_path}")
                 self._append_log(f"Журнал CSV: {files.events_path}")
                 self._append_log(
