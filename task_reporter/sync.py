@@ -457,6 +457,7 @@ def sync_and_collect(
     include_subtasks: bool = True,
     terminal_lookback_days: int = 14,
     task_filter: TaskFilter | None = None,
+    force_history: bool = False,
     progress_cb: Callable[[SyncProgress], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> SyncResult:
@@ -672,8 +673,8 @@ def sync_and_collect(
             try:
                 raw_tasks = connector.list_column_tasks(
                     col.id,
-                    stop_before_ts_ms=stop_terminal_ts if terminal else None,
-                    deep_scan=not terminal,
+                    stop_before_ts_ms=stop_terminal_ts if terminal and not force_history else None,
+                    deep_scan=force_history or not terminal,
                     cancel_event=cancel_event,
                 )
             except InterruptedError:
@@ -731,6 +732,10 @@ def sync_and_collect(
                 scan_active_columns=scan_active_columns,
             )
 
+    if force_history and not cancelled:
+        candidates = [s for s in current_by_id.values()
+                      if active_filter is None or snapshot_matches_filter(s, active_filter, stickers_by_id)]
+
     # Добавляем подзадачи отобранных задач (если они не попали в колонки выбранных досок)
     candidate_ids = {s.task_id for s in candidates}
     if not cancelled and include_subtasks:
@@ -784,7 +789,8 @@ def sync_and_collect(
                 storage.upsert_snapshot(sub_snap)
                 if sub_snap.task_id not in candidate_ids:
                     if (
-                        active_filter is None
+                        force_history
+                        or active_filter is None
                         or not active_filter.sticker_id
                         or prev is None
                         or snapshot_changed(prev, sub_snap)

@@ -11,6 +11,7 @@ import tkinter as tk
 import traceback
 from collections.abc import Callable
 from pathlib import Path
+from dataclasses import replace
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
 
@@ -41,6 +42,8 @@ from .models import (
 from .reports import ReportFiles, build_user_totals, format_number, write_csv_reports
 from .storage import CacheStorage
 from .sync import sync_and_collect
+from .activity_gui import ActivityWindow
+from .responsive import ResponsiveBar
 
 DATE_DISPLAY_FORMAT = "%d.%m.%Y"
 _DATE_INPUT_FORMATS = ("%d.%m.%Y", "%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y")
@@ -555,7 +558,7 @@ class TaskReporterApp:
         self.root = root
         self.root.title(f"{APP_NAME} {APP_VERSION} — Отчёт по часам и статусам YouGile")
         self.root.geometry("1120x800")
-        self.root.minsize(920, 680)
+        self.root.minsize(760, 480)
 
         self.cfg: AppConfig = load_app_config()
         self.storage = CacheStorage(CACHE_DB_PATH)
@@ -570,11 +573,14 @@ class TaskReporterApp:
         self._state_options: list[tuple[str, str, str, StickerState | None]] = []
         self.board_vars: dict[str, tk.BooleanVar] = {}
         self.last_report_files: ReportFiles | None = None
+        self._period_save_job = None
+        self._restoring_period = True
 
         self._configure_styles()
         self._build_ui()
         self._load_cached_meta()
-        self._apply_preset("today")
+        self._restore_period()
+        self._restoring_period = False
         self._poll_queue()
 
         # При наличии API-ключа мягко подгружаем актуальный список проектов и досок
@@ -597,12 +603,27 @@ class TaskReporterApp:
         style.configure("Header.TLabelframe.Label", font=("Segoe UI", 9, "bold"))
 
     def _build_ui(self) -> None:
-        outer = ttk.Frame(self.root, padding=10)
-        outer.pack(fill="both", expand=True)
+        shell = ttk.Frame(self.root)
+        shell.pack(fill="both", expand=True)
+        form_canvas = tk.Canvas(shell, highlightthickness=0)
+        form_scroll = ttk.Scrollbar(shell, orient="vertical", command=form_canvas.yview)
+        form_scroll.pack(side="right", fill="y")
+        form_canvas.pack(fill="both", expand=True)
+        form_canvas.configure(yscrollcommand=form_scroll.set)
+        outer = ttk.Frame(form_canvas, padding=10)
+        form_item = form_canvas.create_window(0, 0, window=outer, anchor="nw")
+        def resize_form(_event=None):
+            form_canvas.itemconfigure(form_item, width=form_canvas.winfo_width(),
+                                      height=max(outer.winfo_reqheight(), form_canvas.winfo_height()))
+            form_canvas.configure(scrollregion=form_canvas.bbox("all"))
+        form_canvas.bind("<Configure>", resize_form)
+        outer.bind("<Configure>", resize_form)
 
         # 1. Верхняя панель: проект и подключение
-        top = ttk.LabelFrame(outer, text="Проект YouGile", padding=8, style="Header.TLabelframe")
-        top.pack(fill="x", pady=(0, 8))
+        top_box = ttk.LabelFrame(outer, text="Проект YouGile", padding=8, style="Header.TLabelframe")
+        top_box.pack(fill="x", pady=(0, 8))
+        top = ResponsiveBar(top_box)
+        top.pack(fill="x")
 
         ttk.Label(top, text="Проект:").pack(side="left")
         self.project_var = tk.StringVar()
@@ -689,8 +710,8 @@ class TaskReporterApp:
         )
         self.period_hint_label.pack(anchor="w", pady=(6, 0))
 
-        self.date_from_var.trace_add("write", lambda *_: self._update_period_hint())
-        self.date_to_var.trace_add("write", lambda *_: self._update_period_hint())
+        self.date_from_var.trace_add("write", lambda *_: self._period_changed())
+        self.date_to_var.trace_add("write", lambda *_: self._period_changed())
 
         # Доски проекта (прокручиваемый список чекбоксов)
         boards_frame = ttk.LabelFrame(mid, text="Доски проекта", padding=8, style="Header.TLabelframe")
@@ -728,7 +749,7 @@ class TaskReporterApp:
         )
         filter_frame.pack(fill="x", pady=(0, 8))
 
-        f_row1 = ttk.Frame(filter_frame)
+        f_row1 = ResponsiveBar(filter_frame)
         f_row1.pack(fill="x", pady=(0, 4))
 
         ttk.Label(f_row1, text="Стикер:").pack(side="left")
@@ -759,7 +780,7 @@ class TaskReporterApp:
 
         ttk.Button(f_row1, text="Сбросить", command=self._reset_task_filter).pack(side="right")
 
-        f_row2 = ttk.Frame(filter_frame)
+        f_row2 = ResponsiveBar(filter_frame)
         f_row2.pack(fill="x")
 
         ttk.Label(f_row2, text="Название:").pack(side="left")
@@ -772,7 +793,7 @@ class TaskReporterApp:
         title_entry.bind("<FocusOut>", lambda _e: self._save_current_config())
 
         self.selected_assigned_ids = list(self.cfg.filter_assigned_ids)
-        f_row3 = ttk.Frame(filter_frame)
+        f_row3 = ResponsiveBar(filter_frame)
         f_row3.pack(fill="x", pady=(6, 0))
         ttk.Label(f_row3, text="Исполнители:").pack(side="left")
         self.assignee_button = ttk.Button(f_row3, command=self._open_assignees)
@@ -804,7 +825,7 @@ class TaskReporterApp:
         )
         ttk.Button(dir_row, text="Обзор...", command=self._choose_reports_dir).pack(side="left")
 
-        opt_row = ttk.Frame(ctrl)
+        opt_row = ResponsiveBar(ctrl)
         opt_row.pack(fill="x", pady=(0, 6))
         self.mode_var = tk.StringVar(value="sync")
         ttk.Radiobutton(
@@ -835,6 +856,9 @@ class TaskReporterApp:
             command=self._start_report_async,
         )
         self.run_btn.pack(side="right")
+        self.activity_btn = ttk.Button(ctrl, text="Диаграмма фактической активности", command=lambda: self._start_report_async(activity=True))
+        self.activity_btn.pack(anchor="e", pady=(0, 6))
+        ttk.Label(ctrl, text="Для диаграммы выбранные исполнители означают авторов записей часов.").pack(anchor="w")
 
         prog_row = ttk.Frame(ctrl)
         prog_row.pack(fill="x")
@@ -1212,6 +1236,50 @@ class TaskReporterApp:
         self.date_from_var.set(format_user_date(d1))
         self.date_to_var.set(format_user_date(d2))
 
+    def _restore_period(self) -> None:
+        try:
+            start = parse_user_date(self.cfg.period_from)
+            end = parse_user_date(self.cfg.period_to)
+            if start > end:
+                raise ValueError()
+        except ValueError:
+            self._apply_preset("today")
+            return
+        self.date_from_var.set(format_user_date(start))
+        self.date_to_var.set(format_user_date(end))
+
+    def _capture_period(self) -> bool:
+        try:
+            start = parse_user_date(self.date_from_var.get())
+            end = parse_user_date(self.date_to_var.get())
+            if start > end:
+                return False
+        except ValueError:
+            return False
+        self.cfg.period_from = start.isoformat()
+        self.cfg.period_to = end.isoformat()
+        return True
+
+    def _period_changed(self) -> None:
+        self._update_period_hint()
+        if self._restoring_period:
+            return
+        if self._period_save_job:
+            self.root.after_cancel(self._period_save_job)
+        self._period_save_job = self.root.after(500, self._persist_period)
+
+    def _persist_period(self) -> None:
+        if self._period_save_job:
+            self.root.after_cancel(self._period_save_job)
+        self._period_save_job = None
+        if self._capture_period():
+            save_app_config(self.cfg)
+
+    def _activity_period_changed(self, start, end) -> None:
+        self.date_from_var.set(format_user_date(start))
+        self.date_to_var.set(format_user_date(end))
+        self._persist_period()
+
     def _open_date_picker(self, which: str) -> None:
         target_var = self.date_from_var if which == "from" else self.date_to_var
         anchor = self.date_from_btn if which == "from" else self.date_to_btn
@@ -1329,6 +1397,7 @@ class TaskReporterApp:
         threading.Thread(target=worker, daemon=True).start()
 
     def _save_current_config(self) -> None:
+        self._capture_period()
         self.cfg.project_id = self._current_project_id()
         self.cfg.project_title = self._current_project_title()
         self.cfg.selected_board_ids = [bid for bid, var in self.board_vars.items() if var.get()]
@@ -1346,7 +1415,7 @@ class TaskReporterApp:
         self.cfg.show_all_company_stickers = bool(self.show_all_stickers_var.get())
         save_app_config(self.cfg)
 
-    def _start_report_async(self) -> None:
+    def _start_report_async(self, *, activity: bool = False) -> None:
         if self.worker_thread and self.worker_thread.is_alive():
             return
 
@@ -1385,10 +1454,15 @@ class TaskReporterApp:
         decimal_sep = self.cfg.decimal_separator
         lookback = self.cfg.terminal_lookback_days
         task_filter = self._build_task_filter()
+        author_ids = task_filter.assigned_ids if activity else ()
+        if activity:
+            # Текущий исполнитель карточки не ограничивает исторического автора записи.
+            task_filter = replace(task_filter, assigned_ids=())
         filter_desc, filter_suffix = self._describe_filter_and_suffix(task_filter)
 
         self.cancel_event.clear()
         self.run_btn.configure(state="disabled")
+        self.activity_btn.configure(state="disabled")
         self.cancel_btn.configure(state="normal")
         self.refresh_btn.configure(state="disabled")
         self.progress.configure(value=0)
@@ -1423,7 +1497,11 @@ class TaskReporterApp:
                     task_filter=task_filter,
                     progress_cb=lambda p: self.msg_queue.put(("progress", p)),
                     cancel_event=self.cancel_event,
+                    force_history=activity,
                 )
+                if activity:
+                    self.msg_queue.put(("activity_done", (result, date_from, date_to, author_ids)))
+                    return
                 files = write_csv_reports(
                     result.events,
                     result.snapshots_by_task,
@@ -1597,7 +1675,18 @@ class TaskReporterApp:
                 self.progress.configure(value=min(100.0, pct))
                 self.status_var.set(p.message)
 
+            elif kind == "activity_done":
+                result, date_from, date_to, author_ids = payload
+                self.run_btn.configure(state="normal")
+                self.activity_btn.configure(state="normal")
+                self.cancel_btn.configure(state="disabled")
+                self.refresh_btn.configure(state="normal")
+                self.status_var.set(f"Данные диаграммы: {len(result.events)} событий.")
+                ActivityWindow(self.root, result, date_from, date_to, author_ids,
+                               on_period_change=self._activity_period_changed)
+
             elif kind == "report_done":
+                self.activity_btn.configure(state="normal")
                 result, files, used_filter = payload
                 self.last_report_files = files
                 if result.stickers_by_id:
@@ -1634,6 +1723,7 @@ class TaskReporterApp:
                 )
 
             elif kind == "report_error":
+                self.activity_btn.configure(state="normal")
                 self.run_btn.configure(state="normal")
                 self.cancel_btn.configure(state="disabled")
                 self.refresh_btn.configure(state="normal")

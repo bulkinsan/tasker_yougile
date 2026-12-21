@@ -93,6 +93,8 @@ class AppConfig:
     filter_title_match: str = "contains"
     filter_assigned_ids: list[str] = field(default_factory=list)
     show_all_company_stickers: bool = False
+    period_from: str = ""
+    period_to: str = ""
 
 
 def parse_env_file(path: Path) -> dict[str, str]:
@@ -222,6 +224,8 @@ def load_app_config() -> AppConfig:
         show_all_company_stickers=bool(
             raw.get("show_all_company_stickers", defaults.show_all_company_stickers)
         ),
+        period_from=str(raw.get("period_from") or ""),
+        period_to=str(raw.get("period_to") or ""),
     )
 
 
