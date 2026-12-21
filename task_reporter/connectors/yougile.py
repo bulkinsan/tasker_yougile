@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import ssl
+import subprocess
 import threading
 import time
 import urllib.error
@@ -10,6 +13,7 @@ import urllib.parse
 import urllib.request
 from collections import deque
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from .. import APP_NAME, APP_VERSION
@@ -107,6 +111,12 @@ def _raw_http_json(
     body: dict[str, Any] | None = None,
     timeout: int = DEFAULT_TIMEOUT_SECONDS,
 ) -> Any:
+    # В Windows используем системный TLS-клиент: он работает и там, где
+    # соединение OpenSSL из Python зависает при согласовании TLS.
+    curl_path = _system_curl_path()
+    if curl_path is not None:
+        return _windows_http_json(curl_path, method, url, api_key=api_key, body=body, timeout=timeout)
+
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json",
@@ -128,6 +138,65 @@ def _raw_http_json(
         raise ConnectorError(f"Сетевая ошибка при обращении к {url}: {exc.reason}") from exc
     except TimeoutError as exc:
         raise ConnectorError(f"Таймаут ({timeout} с) при обращении к {url}") from exc
+    except ConnectionError as exc:
+        raise ConnectorError(f"Соединение прервано при обращении к {url}: {exc}") from exc
+
+
+def _system_curl_path() -> Path | None:
+    if os.name != "nt":
+        return None
+    path = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "curl.exe"
+    return path if path.is_file() else None
+
+
+def _curl_config_string(value: str) -> str:
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t") + '"'
+
+
+def _windows_http_json(
+    curl_path: Path, method: str, url: str, *, api_key: str | None,
+    body: dict[str, Any] | None, timeout: int,
+) -> Any:
+    # Секреты передаются через stdin, не попадают в аргументы процесса и файлы.
+    config = [
+        "header = " + _curl_config_string("Content-Type: application/json"),
+        "header = " + _curl_config_string("Accept: application/json"),
+    ]
+    if api_key:
+        config.append("header = " + _curl_config_string(f"Authorization: Bearer {api_key}"))
+    if body is not None:
+        config.append("data = " + _curl_config_string(json.dumps(body, ensure_ascii=False)))
+    command = [
+        str(curl_path), "--disable", "--silent", "--show-error", "--proto", "=https",
+        "--connect-timeout", str(min(timeout, 10)), "--max-time", str(timeout),
+        "--user-agent", USER_AGENT, "--request", method.upper(),
+        "--url", url, "--write-out", "\n%{http_code}", "--config", "-",
+    ]
+    try:
+        result = subprocess.run(
+            command, input=("\n".join(config) + "\n").encode("utf-8"),
+            capture_output=True, timeout=timeout + 5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ConnectorError(f"Таймаут ({timeout} с) при обращении к {url}") from TimeoutError()
+    except OSError as exc:
+        raise ConnectorError(f"Не удалось запустить системный HTTPS-клиент: {exc}") from exc
+    if result.returncode:
+        # Не выводим stderr: в нём могут оказаться данные запроса.
+        message = f"Ошибка системного HTTPS-клиента (код {result.returncode}) при обращении к {url}"
+        if result.returncode in {5, 6, 7, 18, 28, 35, 52, 55, 56}:
+            raise ConnectorError(message) from ConnectionError(message)
+        raise ConnectorError(message)
+    raw, _, status_text = result.stdout.rpartition(b"\n")
+    try:
+        status = int(status_text)
+    except ValueError as exc:
+        raise ConnectorError("Системный HTTPS-клиент вернул некорректный статус ответа.") from exc
+    text = raw.decode("utf-8", errors="replace")
+    if not 200 <= status < 300:
+        raise ConnectorError(_format_http_error(status, text, url), status=status)
+    return json.loads(text) if text.strip() else {}
 
 
 class YouGileConnector(TaskConnector):
@@ -189,11 +258,21 @@ class YouGileConnector(TaskConnector):
                 )
             except ConnectorError as exc:
                 last_exc = exc
-                if exc.status in RETRYABLE_HTTP_CODES and attempt < 2:
+                # Сетевые сбои чтения можно повторить без изменения данных на сервере.
+                cause = exc.__cause__
+                reason = cause.reason if isinstance(cause, urllib.error.URLError) else cause
+                network_retry = (
+                    method.upper() == "GET"
+                    and isinstance(reason, (TimeoutError, ConnectionError, OSError))
+                    and not isinstance(reason, ssl.SSLCertVerificationError)
+                    and exc.status is None
+                )
+                if (exc.status in RETRYABLE_HTTP_CODES or network_retry) and attempt < 2:
                     pause = 10.0 if exc.status == 429 else 2.0 * (attempt + 1)
                     if self.status_callback:
                         self.status_callback(
-                            f"Временная ошибка HTTP {exc.status}, повтор через {int(pause)} с..."
+                            f"{'Временная сетевая ошибка' if network_retry else f'Временная ошибка HTTP {exc.status}'}, "
+                            f"повтор {attempt + 1}/2 через {int(pause)} с..."
                         )
                     if cancel_event:
                         if cancel_event.wait(pause):
@@ -444,6 +523,25 @@ class YouGileConnector(TaskConnector):
             offset += len(items)
 
         return result
+
+    def list_filtered_tasks(self, *, title: str = "", assigned_ids: tuple[str, ...] = (),
+                            cancel_event: threading.Event | None = None) -> list[dict[str, Any]]:
+        """Ищет на сервере по названию и любому из выбранных исполнителей."""
+        found: dict[str, dict[str, Any]] = {}
+        for user_id in assigned_ids or ("",):
+            offset = 0
+            while True:
+                payload = self._request("GET", "/task-list", query={
+                    "title": title, "assignedTo": user_id, "limit": 1000, "offset": offset,
+                }, cancel_event=cancel_event)
+                items, has_next = _extract_items(payload)
+                for item in items:
+                    if item.get("id"):
+                        found[str(item["id"])] = item
+                if not items or not has_next:
+                    break
+                offset += len(items)
+        return list(found.values())
 
     def get_task(self, task_id: str) -> dict[str, Any]:
         encoded = urllib.parse.quote(task_id.strip(), safe="")
