@@ -710,7 +710,7 @@ class TaskReporterCoreTests(unittest.TestCase):
                 db.close()
 
     def test_resolve_app_paths_modes(self) -> None:
-        self.assertEqual(APP_VERSION, "1.1.0")
+        self.assertEqual(APP_VERSION, "1.2.0")
         fake_mod = Path(r"F:\TaskReporter\task_reporter\config.py")
         fake_home = Path(r"C:\Users\Alice")
         fake_local = Path(r"C:\Users\Alice\AppData\Local")

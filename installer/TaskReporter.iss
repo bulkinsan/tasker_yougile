@@ -1,7 +1,7 @@
 ﻿; Скрипт установщика Inno Setup 6 для TaskReporter (установка без прав администратора)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.0"
+  #define MyAppVersion "1.2.0"
 #endif
 
 #define MyAppName "TaskReporter"
