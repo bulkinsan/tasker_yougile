@@ -18,6 +18,7 @@ from typing import Any
 from . import APP_NAME, APP_VERSION
 from .config import (
     CACHE_DB_PATH,
+    APP_ROOT,
     DATA_DIR,
     DEFAULT_BASE_URL,
     ENV_FILE,
@@ -44,6 +45,9 @@ from .storage import CacheStorage
 from .sync import sync_and_collect
 from .activity_gui import ActivityWindow
 from .responsive import ResponsiveBar
+from .snapshot import read_snapshot, write_snapshot, session_snapshot_path
+import shutil
+import atexit
 
 DATE_DISPLAY_FORMAT = "%d.%m.%Y"
 _DATE_INPUT_FORMATS = ("%d.%m.%Y", "%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y")
@@ -562,6 +566,17 @@ class TaskReporterApp:
 
         self.cfg: AppConfig = load_app_config()
         self.storage = CacheStorage(CACHE_DB_PATH)
+        self.api_storage = self.storage
+        self.file_storage = None
+        self.loaded_snapshot = None
+        self.last_snapshot_path = None
+        self.temp_snapshot = session_snapshot_path(APP_ROOT)
+        atexit.register(self.temp_snapshot.unlink, missing_ok=True)
+        self._background_threads = []
+        self._source_mode = self.cfg.source_mode
+        if self._source_mode == "file":
+            self.file_storage = CacheStorage(Path(":memory:"))
+            self.storage = self.file_storage
         self.msg_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.cancel_event = threading.Event()
         self.worker_thread: threading.Thread | None = None
@@ -584,16 +599,19 @@ class TaskReporterApp:
         self._poll_queue()
 
         # При наличии API-ключа мягко подгружаем актуальный список проектов и досок
-        api_key, _, _ = load_api_credentials()
-        if api_key:
+        api_key = load_api_credentials()[0] if self._source_mode == "api" else ""
+        if api_key and self._source_mode == "api":
             self._append_log("API-ключ найден. Обновляю список проектов и досок...")
             self.root.after(200, self._refresh_projects_async)
+        elif self._source_mode == "file":
+            self._append_log("Файловый режим: откройте снимок. Сетевые запросы отключены.")
         else:
             self._append_log(
                 "API-ключ не найден. Нажмите «Подключение (API)» в верхней панели."
             )
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._apply_source_controls()
 
     def _configure_styles(self) -> None:
         style = ttk.Style()
@@ -618,6 +636,14 @@ class TaskReporterApp:
             form_canvas.configure(scrollregion=form_canvas.bbox("all"))
         form_canvas.bind("<Configure>", resize_form)
         outer.bind("<Configure>", resize_form)
+        sources = ResponsiveBar(outer)
+        sources.pack(fill="x", pady=(0, 6))
+        ttk.Label(sources, text="Источник данных:").pack(side="left")
+        self.source_var = tk.StringVar(value=self._source_mode)
+        for label, value in (("API YouGile", "api"), ("Файл снимка (без сети)", "file")):
+            ttk.Radiobutton(sources, text=label, value=value, variable=self.source_var, command=self._change_source).pack(side="left")
+        ttk.Button(sources, text="Открыть снимок…", command=self._open_snapshot).pack(side="left")
+        ttk.Button(sources, text="Сохранить снимок как…", command=self._save_snapshot_as).pack(side="left")
 
         # 1. Верхняя панель: проект и подключение
         top_box = ttk.LabelFrame(outer, text="Проект YouGile", padding=8, style="Header.TLabelframe")
@@ -1158,6 +1184,8 @@ class TaskReporterApp:
                          self.selected_assigned_ids, apply)
 
     def _refresh_users_async(self) -> None:
+        if self._source_mode == "file":
+            return
         key, url, _ = load_api_credentials()
         if not key:
             messagebox.showinfo("Исполнители", "Сначала настройте подключение к YouGile.")
@@ -1171,7 +1199,7 @@ class TaskReporterApp:
                 self.msg_queue.put(("users_loaded", len(users)))
             except Exception as exc:
                 self.msg_queue.put(("users_error", str(exc)))
-        threading.Thread(target=worker, daemon=True).start()
+        self._start_metadata_worker(worker)
 
     def _build_task_filter(self) -> TaskFilter:
         sticker = self._selected_sticker()
@@ -1337,6 +1365,9 @@ class TaskReporterApp:
             self.reports_dir_var.set(chosen)
 
     def _open_connection_dialog(self) -> None:
+        if self._source_mode == "file":
+            messagebox.showinfo("Файловый режим", "Для подключения переключитесь в режим API.")
+            return
         ConnectionDialog(self.root, on_saved=self._refresh_projects_async)
 
     def _on_project_selected(self) -> None:
@@ -1351,6 +1382,8 @@ class TaskReporterApp:
             self._refresh_boards_async(pid)
 
     def _refresh_projects_async(self) -> None:
+        if self._source_mode == "file":
+            return
         api_key, base_url, _ = load_api_credentials()
         if not api_key:
             messagebox.showinfo("Подключение", "Сначала настройте API-ключ в «Подключение (API)».")
@@ -1377,9 +1410,11 @@ class TaskReporterApp:
             except Exception as exc:  # noqa: BLE001
                 self.msg_queue.put(("meta_error", str(exc)))
 
-        threading.Thread(target=worker, daemon=True).start()
+        self._start_metadata_worker(worker)
 
     def _refresh_boards_async(self, project_id: str) -> None:
+        if self._source_mode == "file":
+            return
         api_key, base_url, _ = load_api_credentials()
         if not api_key:
             return
@@ -1394,7 +1429,88 @@ class TaskReporterApp:
             except Exception as exc:  # noqa: BLE001
                 self.msg_queue.put(("meta_error", str(exc)))
 
-        threading.Thread(target=worker, daemon=True).start()
+        self._start_metadata_worker(worker)
+
+    def _start_metadata_worker(self, worker):
+        thread = threading.Thread(target=worker, daemon=True)
+        self._background_threads.append(thread)
+        thread.start()
+
+    def _busy(self):
+        return (self.worker_thread and self.worker_thread.is_alive()) or any(t.is_alive() for t in self._background_threads)
+
+    def _apply_source_controls(self):
+        state = "disabled" if self._source_mode == "file" else "normal"
+        self.refresh_btn.configure(state=state)
+        self.refresh_users_btn.configure(state=state)
+        if self._source_mode == "file":
+            self.mode_var.set("cache")
+
+    def _change_source(self):
+        if self._busy():
+            self.source_var.set(self._source_mode)
+            messagebox.showinfo("Загрузка", "Дождитесь окончания загрузки или отмените её перед сменой режима.")
+            return False
+        new_mode = self.source_var.get()
+        if new_mode != self._source_mode:
+            self._source_mode = new_mode
+            if new_mode == "file":
+                if self.file_storage is None:
+                    self.file_storage = CacheStorage(Path(":memory:"))
+                self.storage = self.file_storage
+            else:
+                self.storage = self.api_storage
+            self.cfg.selected_board_ids = []
+            self._load_cached_meta()
+            self._update_assignee_label()
+            self.cfg.source_mode = new_mode
+            save_app_config(self.cfg)
+        self._apply_source_controls()
+        self.status_var.set("Файловый режим: откройте снимок. Запросы к YouGile отключены." if new_mode == "file" else "Режим API. Обновление выполняется по команде пользователя.")
+        return True
+
+    def _open_snapshot(self):
+        if self._busy():
+            messagebox.showinfo("Загрузка", "Сначала дождитесь окончания текущей загрузки.")
+            return
+        path = filedialog.askopenfilename(filetypes=[("Снимок TaskReporter", "*.ygsnapshot"), ("Все файлы", "*.*")])
+        if not path:
+            return
+        try:
+            storage, project, start, end, partial = read_snapshot(path)
+        except ValueError as exc:
+            messagebox.showerror("Ошибка снимка", str(exc))
+            return
+        if self.file_storage:
+            self.file_storage.close()
+        self.file_storage = storage
+        self.loaded_snapshot = Path(path)
+        self._source_mode = "file"
+        self.source_var.set("file")
+        self.storage = storage
+        self.cfg.project_id, self.cfg.project_title = project.id, project.title
+        self.cfg.selected_board_ids = []
+        self.cfg.source_mode = "file"
+        self._load_cached_meta()
+        self._update_assignee_label()
+        self.date_from_var.set(format_user_date(start))
+        self.date_to_var.set(format_user_date(end))
+        self._save_current_config()
+        self._apply_source_controls()
+        self.status_var.set(f"Снимок открыт: {Path(path).name}. Без сети. История ограничена сохранёнными данными." + (" Загрузка была прервана." if partial else ""))
+
+    def _save_snapshot_as(self):
+        source = self.loaded_snapshot if self._source_mode == "file" else self.last_snapshot_path
+        if not source or not source.is_file():
+            messagebox.showinfo("Снимок", "Сначала загрузите данные отчёта или диаграммы в режиме API либо откройте готовый снимок.")
+            return
+        target = filedialog.asksaveasfilename(defaultextension=".ygsnapshot", filetypes=[("Снимок TaskReporter", "*.ygsnapshot")])
+        if target and Path(target).resolve() != source.resolve():
+            try:
+                shutil.copyfile(source, target)
+                self.status_var.set("Снимок сохранён. Файл содержит задачи, сотрудников и события.")
+            except OSError as exc:
+                messagebox.showerror("Сохранение снимка", str(exc))
 
     def _save_current_config(self) -> None:
         self._capture_period()
@@ -1436,8 +1552,11 @@ class TaskReporterApp:
             messagebox.showwarning("Доски", "Отметьте хотя бы одну доску для отчёта.")
             return
 
-        cache_only = self.mode_var.get() == "cache"
-        api_key, base_url, _ = load_api_credentials()
+        if self._source_mode == "file" and not self.loaded_snapshot:
+            messagebox.showinfo("Файловый режим", "Откройте файл снимка перед построением отчёта или диаграммы.")
+            return
+        cache_only = self._source_mode == "file" or self.mode_var.get() == "cache"
+        api_key, base_url, _ = load_api_credentials() if not cache_only else ("", DEFAULT_BASE_URL, "")
         if not cache_only and not api_key:
             messagebox.showwarning(
                 "Подключение",
@@ -1447,6 +1566,8 @@ class TaskReporterApp:
 
         self._save_current_config()
         project_id = self.cfg.project_id
+        snapshot_project = Project(project_id, self.cfg.project_title)
+        source_mode = self._source_mode
         out_dir = Path(self.cfg.reports_dir)
         include_subtasks = self.cfg.include_subtasks
         scan_active = self.cfg.scan_active_columns
@@ -1499,6 +1620,9 @@ class TaskReporterApp:
                     cancel_event=self.cancel_event,
                     force_history=activity,
                 )
+                if source_mode == "api":
+                    write_snapshot(self.temp_snapshot, result, snapshot_project, date_from, date_to)
+                    self.last_snapshot_path = self.temp_snapshot
                 if activity:
                     self.msg_queue.put(("activity_done", (result, date_from, date_to, author_ids)))
                     return
@@ -1600,6 +1724,9 @@ class TaskReporterApp:
                 kind, payload = self.msg_queue.get_nowait()
             except queue.Empty:
                 break
+
+            if self._source_mode == "file" and kind in ("meta_loaded", "boards_loaded", "meta_error", "users_loaded", "users_error"):
+                continue
 
             if kind in ("users_loaded", "users_error"):
                 self.refresh_users_btn.configure(state="normal")
@@ -1731,6 +1858,8 @@ class TaskReporterApp:
                 self._append_log(f"Ошибка отчёта: {payload}")
                 messagebox.showerror("Ошибка отчёта", str(payload))
 
+        if self._source_mode == "file":
+            self._apply_source_controls()
         self.root.after(100, self._poll_queue)
 
     def _open_path(self, path: Path) -> None:
@@ -1754,8 +1883,18 @@ class TaskReporterApp:
 
     def _on_close(self) -> None:
         self.cancel_event.set()
+        if self._busy():
+            self.status_var.set("Завершение загрузки и удаление временного снимка…")
+            self.root.after(200, self._on_close)
+            return
         self._save_current_config()
-        self.storage.close()
+        self.api_storage.close()
+        if self.file_storage:
+            self.file_storage.close()
+        try:
+            self.temp_snapshot.unlink(missing_ok=True)
+        except OSError as exc:
+            messagebox.showerror("Временный снимок", f"Не удалось удалить {self.temp_snapshot}: {exc}")
         self.root.destroy()
 
 

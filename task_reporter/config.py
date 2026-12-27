@@ -95,6 +95,7 @@ class AppConfig:
     show_all_company_stickers: bool = False
     period_from: str = ""
     period_to: str = ""
+    source_mode: str = "api"
 
 
 def parse_env_file(path: Path) -> dict[str, str]:
@@ -226,6 +227,7 @@ def load_app_config() -> AppConfig:
         ),
         period_from=str(raw.get("period_from") or ""),
         period_to=str(raw.get("period_to") or ""),
+        source_mode="file" if raw.get("source_mode") == "file" else "api",
     )
 
 
